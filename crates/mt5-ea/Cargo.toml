@@ -1,0 +1,11 @@
+[package]
+name = "mt5-ea"
+description = "Expert advisors for mt5-rust: strategy logic and an M1 backtester, no I/O"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

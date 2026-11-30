@@ -278,6 +278,7 @@ struct State {
     reconnects: AtomicU32,
     /// Set when the server rejects the password: never retried, so a bad password cannot lock the account.
     fatal: StdMutex<Option<String>>,
+    ea: std::sync::OnceLock<Arc<crate::ea::Host>>,
 }
 
 impl State {
@@ -340,11 +341,21 @@ async fn serve(c: Creds) -> Result<i32> {
         bail!("already running for {} ({})", key(&c.server, c.login), path.display());
     }
     let _ = std::fs::remove_file(&path);
-    let st = Arc::new(State { creds: c, password, client: RwLock::new(None), trade_lock: Default::default(), started: now(), reconnects: AtomicU32::new(0), fatal: StdMutex::new(None) });
+    let st = Arc::new(State { creds: c, password, client: RwLock::new(None), trade_lock: Default::default(), started: now(), reconnects: AtomicU32::new(0), fatal: StdMutex::new(None), ea: Default::default() });
     st.client().await?; // fail fast on a bad login, before anyone can connect
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     tracing::info!("serving on {}", path.display());
+    {
+        let s2 = st.clone();
+        let get: crate::ea::ClientFn = Arc::new(move || {
+            let s = s2.clone();
+            Box::pin(async move { s.client().await })
+        });
+        let host = crate::ea::Host::new(&key(&st.creds.server, st.creds.login), get, st.trade_lock.clone());
+        host.resume();
+        let _ = st.ea.set(host);
+    }
 
     // reconnect in the background so the session is warm when the next command arrives
     let watcher = {
@@ -417,7 +428,7 @@ async fn handle(st: Arc<State>, s: UnixStream, stop: tokio::sync::mpsc::Sender<(
                     Ok(cli) => match st.client().await {
                         Err(e) => fail(&mut out, e).await,
                         Ok(client) => {
-                            let ctx = Ctx { client, live: req.live, trade_lock: st.trade_lock.clone() };
+                            let ctx = Ctx { client, live: req.live, trade_lock: st.trade_lock.clone(), ea: st.ea.get().cloned() };
                             let Some(cmd) = cli.cmd.as_ref() else {
                                 let _ = out.emit(&json!({ "error": "no command" })).await;
                                 let _ = out.emit(&json!({ "__exit": 1 })).await;

@@ -16,6 +16,7 @@ No Windows, no Wine, no EA bridge. Runs on macOS, Linux and a Raspberry Pi.
 |---|---|
 | `mt5-proto` | Pure codec: AES-256-CBC framing, request builders, record parsers. No I/O, unit-tested. |
 | `mt5-client` | Async (tokio) session: handshake, login, request/reply matching, push events, trading. |
+| `mt5-ea` | Expert advisors without I/O: ThreeCandle strategy and an M1-path backtester. |
 | `mt5-cli` | `mt5` binary. One JSON document per command, NDJSON for streams, `{"error":..}` + exit 1 on failure, exit 2 when a trade is rejected. |
 
 ## Quick start
@@ -100,6 +101,35 @@ orders / 30-day history. It remembers symbol, timeframe, zoom, indicators and lo
 Orders on a real account need `--live`. It runs through the same background session as the CLI
 (about 25 MB RAM in total). Screenshots are rendered from the app itself
 (`MT5_TUI_SNAPSHOT`, `MT5_TUI_SNAPSHOT_HTML`, `MT5_TUI_MASK`).
+
+## Expert advisors
+
+EAs run inside the account's background session, so they keep trading after the terminal closes
+and pick up again after a reconnect or a restart of the session.
+
+```sh
+mt5 ea backtest threecandle --symbol XAUUSD --days 120 --trades   # on the broker's own M1 + H1 history
+mt5 ea start threecandle --symbol XAUUSD --lots 0.01 --dry-run   # every decision logged, no orders
+mt5 ea start threecandle --symbol XAUUSD --lots 0.01 --live      # real account: real orders
+mt5 ea list                       # status, open trade, trades / wins / profit, last decision
+mt5 ea logs -n 50
+mt5 ea stop [id] [--close]        # the open trade keeps its SL unless --close
+```
+
+`threecandle` is ThreeCandle v3.10–3.12 (gold, H1): three same-colour H1 bars that break the
+last swing or 20-bar range, with EMA50, the 30-day EMA and its slope, and ≥ 1 ATR of movement;
+SL at the middle bar (at least 1.5 ATR), trailing 3 ATR once 3 ATR in profit, no TP. One
+signal per direction, one trade at a time, three losses in a row pause entries for an hour.
+
+Guards that the session enforces: fixed `--lots` with a `--max-lots` cap, `--daily-loss 5`
+(% of the day's starting equity: close the EA's trade, no new trades until the next server
+day), `--max-spread 0.5`, and `--live` to start on a real account. State and log:
+`~/.config/mt5-rust/ea/<login>@<server>/`.
+
+The strategy code (`crates/mt5-ea`) has no I/O and is shared by the live runner and the
+backtester. On the research data it reproduces the original JavaScript backtest trade for
+trade (Binance XAUUSDT: 91 trades, PAXG 2020–2026: 549 trades, both M1 paths).
+Backtests are not a promise: the edge comes from strongly trending gold years.
 
 ## Benchmark
 

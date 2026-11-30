@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 mt5-client.workspace = true
+mt5-ea.workspace = true
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true

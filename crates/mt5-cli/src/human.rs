@@ -244,6 +244,7 @@ pub fn render(cmd: &Cmd, v: &Value) -> Option<String> {
             }
             out
         }
+        Cmd::Ea { action } => ea(action, v)?,
         Cmd::Positions => positions(v.as_array()?),
         Cmd::Position { .. } => {
             let p = v;
@@ -360,4 +361,67 @@ mod tests {
         assert_eq!(parse_time("1700000000"), Some(1700000000));
         assert_eq!(parse_time("2026-13-01"), None);
     }
+}
+
+fn flat(v: &Value) -> Vec<(&str, String)> {
+    v.as_object()
+        .map(|o| {
+            o.iter()
+                .filter(|(_, x)| !x.is_array() && !x.is_object() && !x.is_null())
+                .map(|(k, x)| (k.as_str(), x.as_str().map(String::from).unwrap_or_else(|| x.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn ea(action: &crate::ea::EaCmd, v: &Value) -> Option<String> {
+    use crate::ea::EaCmd;
+    Some(match action {
+        EaCmd::Logs { .. } => v.get("log")?.as_str()?.to_string(),
+        EaCmd::List => {
+            let list = v.as_array()?;
+            if list.is_empty() {
+                return Some("no EA yet — mt5 ea start threecandle --symbol XAUUSD --lots 0.01 [--dry-run]".into());
+            }
+            let rows = list
+                .iter()
+                .map(|e| {
+                    let (set, st, live) = (&e["settings"], &e["state"], &e["live"]);
+                    let mode = if set["dry_run"].as_bool() == Some(true) { "dry run" } else if set["live"].as_bool() == Some(true) { "REAL" } else { "demo" };
+                    let status = if e["running"].as_bool() == Some(true) {
+                        if st["locked"].as_bool() == Some(true) { "running, daily lock".to_string() } else { "running".to_string() }
+                    } else {
+                        "stopped".to_string()
+                    };
+                    vec![
+                        c(s(e, "id")),
+                        c(status),
+                        c(mode),
+                        c(s(set, "symbol")),
+                        c(f(set, "lots")),
+                        c(st["ticket"].as_i64().map(|t| format!("#{t}")).unwrap_or_else(|| "-".into())),
+                        c(format!("{} ({} won)", i(st, "trades"), i(st, "wins"))),
+                        pnl(f(st, "profit")),
+                        c(live.get("last_decision").and_then(Value::as_str).unwrap_or("-")),
+                    ]
+                })
+                .collect();
+            table(&["id", "status", "mode", "symbol", "lots", "trade", "trades", "profit", "last decision"], rows)
+        }
+        _ => {
+            let mut out = kv(&flat(v));
+            if let Some(list) = v.get("list").and_then(Value::as_array) {
+                let rows = list
+                    .iter()
+                    .map(|t| vec![c(s(t, "open")), c(s(t, "side")), c(f(t, "entry")), c(f(t, "sl")), c(s(t, "close")), c(f(t, "exit")), c(format!("{:+.2}", f(t, "r"))), pnl(f(t, "profit_per_0_01_lot")), c(s(t, "why"))])
+                    .collect();
+                out.push_str("\n\n");
+                out.push_str(&table(&["open", "side", "entry", "sl", "close", "exit", "R", "per 0.01 lot", "exit by"], rows));
+            }
+            if let Some(list) = v.get("stopped").and_then(Value::as_array) {
+                out = list.iter().map(|x| format!("stopped {}{}", s(x, "id"), x["open_ticket"].as_i64().map(|t| format!(" — trade #{t} stays open with its SL")).unwrap_or_default())).collect::<Vec<_>>().join("\n");
+            }
+            out
+        }
+    })
 }

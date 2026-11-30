@@ -116,6 +116,7 @@ enum Msg {
     Done(String, bool),
     Err(String),
     Accounts(Vec<(accounts::Entry, bool)>),
+    Eas(Vec<Value>),
 }
 
 struct App {
@@ -155,6 +156,8 @@ struct App {
     watch_state: TableState,
     stream: Option<tokio::task::JoinHandle<()>>,
     summary: Option<Value>,
+    /// `mt5 ea list` of this account
+    eas: Vec<Value>,
     history: Vec<Value>,
     tab: usize,
     bottom_state: TableState,
@@ -319,6 +322,28 @@ impl App {
                 Err(e) => Msg::Err(format!("older bars: {e}")),
             }
         });
+    }
+
+    fn refresh_eas(&self) {
+        let c = self.creds.clone();
+        spawn(&self.tx, async move {
+            match daemon::run_json(&c, args(&["ea", "list"]), false).await {
+                Ok((v, 0)) => Msg::Eas(v.into_iter().next().and_then(|x| x.as_array().cloned()).unwrap_or_default()),
+                _ => Msg::Eas(vec![]),
+            }
+        });
+    }
+
+    /// Running EAs, the one trading the chart symbol first.
+    fn active_eas(&self) -> Vec<&Value> {
+        let mut v: Vec<&Value> = self.eas.iter().filter(|e| e["running"].as_bool() == Some(true)).collect();
+        v.sort_by_key(|e| e.pointer("/settings/symbol").and_then(Value::as_str) != Some(self.symbol.as_str()));
+        v
+    }
+
+    /// Position tickets opened by a running or stopped EA.
+    fn ea_tickets(&self) -> Vec<i64> {
+        self.eas.iter().filter_map(|e| e.pointer("/state/ticket").and_then(Value::as_i64)).collect()
     }
 
     fn refresh_summary(&self) {
@@ -531,6 +556,7 @@ impl App {
                 }
             }
             Msg::Summary(v) => self.summary = Some(v),
+            Msg::Eas(v) => self.eas = v,
             Msg::History(h) => self.history = h,
             Msg::Tick(v) => {
                 if v.get("event").and_then(Value::as_str) != Some("tick") {
@@ -990,6 +1016,7 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
         watch_state: TableState::default().with_selected(Some(0)),
         stream: None,
         summary: None,
+        eas: vec![],
         history: vec![],
         tab: 0,
         bottom_state: TableState::default().with_selected(Some(0)),
@@ -1021,6 +1048,7 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
     app.load_symbol(&first);
     app.load_bars();
     app.refresh_summary();
+    app.refresh_eas();
     app.refresh_history();
     let mut names: Vec<String> = watch;
     if names.is_empty() {
@@ -1051,6 +1079,7 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
                 _ = every_sec.tick() => {
                     n += 1;
                     app.refresh_summary();
+                    if n % 5 == 0 { app.refresh_eas(); }
                     if n % 30 == 0 { app.refresh_last_bars(); }
                     if n % 60 == 0 && app.tab == 2 { app.refresh_history(); }
                     if n % 10 == 0 { app.save_view(); }
@@ -1436,6 +1465,23 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     spans.push(Span::styled(format!("   lots {} ", app.lots_str()), Style::default().add_modifier(Modifier::BOLD)));
     if !app.live && !app.is_demo() && app.summary.is_some() {
         spans.push(Span::styled(" trading off (no --live) ", Style::default().fg(Color::Yellow)));
+    }
+    for e in app.active_eas() {
+        let set = &e["settings"];
+        let (state, color) = if e.pointer("/state/locked").and_then(Value::as_bool) == Some(true) {
+            ("daily lock", Color::Yellow)
+        } else if set["dry_run"].as_bool() == Some(true) {
+            ("dry run", Color::Yellow)
+        } else if e.pointer("/live/error").is_some_and(|x| !x.is_null()) && e.pointer("/live/connected").and_then(Value::as_bool) != Some(true) {
+            ("paused", DOWN)
+        } else {
+            ("running", UP)
+        };
+        let sym = set["symbol"].as_str().unwrap_or("");
+        let other = if sym != app.symbol { format!(" {sym}") } else { String::new() };
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(format!(" EA {}{other} ", set["strategy"].as_str().unwrap_or("")), Style::default().bg(Color::Rgb(41, 98, 255)).fg(Color::White)));
+        spans.push(Span::styled(format!(" ● {state}"), Style::default().fg(color)));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -1965,14 +2011,21 @@ fn draw_bottom(f: &mut Frame, area: Rect, app: &mut App) {
         let x = v.as_f64().unwrap_or(0.0);
         if x == 0.0 { "-".to_string() } else { fmt_px(x, d) }
     };
+    let ea_tix = app.ea_tickets();
     let (header, rows, widths): (Vec<&str>, Vec<Row>, Vec<Constraint>) = match app.tab {
         0 => (
             vec!["TICKET", "SYMBOL", "SIDE", "LOTS", "OPEN", "NOW", "SL", "TP", "PROFIT"],
             pos.iter()
                 .map(|p| {
                     let d = p["digits"].as_u64().unwrap_or(2) as u32;
+                    let tk = p["ticket"].as_i64().unwrap_or(0);
+                    let ticket = if ea_tix.contains(&tk) {
+                        Line::from(vec![Span::raw(tk.to_string()), Span::styled(" EA", Style::default().fg(Color::Rgb(130, 170, 255)).add_modifier(Modifier::BOLD))])
+                    } else {
+                        Line::from(tk.to_string())
+                    };
                     Row::new(vec![
-                        Cell::from(p["ticket"].to_string()),
+                        Cell::from(ticket),
                         Cell::from(p["symbol"].as_str().unwrap_or("").to_string()),
                         Cell::from(Span::styled(p["side"].as_str().unwrap_or("").to_string(), Style::default().fg(if p["side"] == "BUY" { UP } else { DOWN }))),
                         Cell::from(p["volume"].to_string()),
@@ -1984,7 +2037,7 @@ fn draw_bottom(f: &mut Frame, area: Rect, app: &mut App) {
                     ])
                 })
                 .collect(),
-            vec![Constraint::Length(12), Constraint::Length(10), Constraint::Length(5), Constraint::Length(6), Constraint::Length(11), Constraint::Length(11), Constraint::Length(11), Constraint::Length(11), Constraint::Length(10)],
+            vec![Constraint::Length(15), Constraint::Length(10), Constraint::Length(5), Constraint::Length(6), Constraint::Length(11), Constraint::Length(11), Constraint::Length(11), Constraint::Length(11), Constraint::Length(10)],
         ),
         1 => (
             vec!["TICKET", "SYMBOL", "TYPE", "LOTS", "PRICE", "SL", "TP", "PLACED"],
@@ -2052,6 +2105,21 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             return;
         }
     }
+    let mut spans = vec![];
+    if let Some(e) = app.active_eas().first() {
+        let d = e.pointer("/live/last_decision").and_then(Value::as_str).or(e.pointer("/state/last_decision").and_then(Value::as_str)).map(String::from).or_else(|| {
+            // after a restart: the last log line without its timestamp
+            e["last_log"].as_str().map(|l| l.split_once("UTC  ").map(|(_, m)| m.to_string()).unwrap_or_else(|| l.to_string()))
+        });
+        if let Some(d) = d {
+            // "bar 2026-11-30 18:00 closed …" → "18:00 closed …"
+            let d = d.strip_prefix("bar ").and_then(|r| r.get(11..)).map(String::from).unwrap_or(d);
+            let d: String = d.chars().take(70).collect();
+            spans.push(Span::styled(" EA ", Style::default().bg(Color::Rgb(41, 98, 255)).fg(Color::White)));
+            spans.push(Span::styled(format!(" {d} "), Style::default().fg(Color::Rgb(130, 170, 255))));
+            spans.push(Span::styled("│ ", Style::default().fg(DIM)));
+        }
+    }
     let keys: [(&str, &str); 17] = [
         ("b/s", "buy/sell"),
         ("1-9", "timeframe"),
@@ -2071,7 +2139,6 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         ("r", "reload"),
         ("q", "quit"),
     ];
-    let mut spans = vec![];
     for (k, d) in keys {
         spans.push(Span::styled(format!(" {k} "), Style::default().fg(Color::Black).bg(DIM)));
         spans.push(Span::raw(format!(" {d}  ")));

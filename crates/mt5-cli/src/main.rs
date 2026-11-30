@@ -9,6 +9,7 @@
 
 mod accounts;
 mod daemon;
+mod ea;
 mod home;
 mod human;
 mod ta;
@@ -226,6 +227,11 @@ pub enum Cmd {
     Hosts,
     /// Connect and complete the encrypted handshake (no login)
     Hello,
+    /// Expert advisors running in the background session: start, list, logs, stop, backtest
+    Ea {
+        #[command(subcommand)]
+        action: ea::EaCmd,
+    },
     /// Background session that stays logged in (started automatically)
     Daemon {
         #[command(subcommand)]
@@ -398,6 +404,8 @@ pub struct Ctx {
     pub live: bool,
     /// Serialises orders so one request's `--live` cannot leak into another's.
     pub trade_lock: Arc<tokio::sync::Mutex<()>>,
+    /// EA host of the background session (None with --no-daemon)
+    pub ea: Option<Arc<ea::Host>>,
 }
 
 #[derive(Clone)]
@@ -504,7 +512,7 @@ async fn run(cli: &Cli) -> Result<i32> {
             let c = creds(cli)?;
             let pw = c.password.as_deref().context("no password: use `mt5 login <name>` or set MT5_PASSWORD")?;
             let client = login_session(&c.server, c.login, pw).await?;
-            let ctx = Ctx { client: client.clone(), live: cli.live, trade_lock: Default::default() };
+            let ctx = Ctx { client: client.clone(), live: cli.live, trade_lock: Default::default(), ea: None };
             let code = exec(cmd, &ctx, &mut out).await;
             client.logout().await;
             return code;
@@ -630,6 +638,7 @@ pub async fn login(name: &str, server: &str, login: u64, from_stdin: bool, out: 
 pub async fn exec(cmd: &Cmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
     let c = &ctx.client;
     match cmd {
+        Cmd::Ea { action } => return ea::command(action, ctx, out).await,
         Cmd::Account => out.emit(&serde_json::to_value(c.account().await?)?).await?,
         Cmd::Summary => {
             let a = c.account().await?;
@@ -847,7 +856,7 @@ pub async fn exec(cmd: &Cmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
 
 /// Orders change state on the server: the daemon never abandons them half-way.
 pub fn is_trade(cmd: &Cmd) -> bool {
-    matches!(cmd, Cmd::Buy(_) | Cmd::Sell(_) | Cmd::BuyLimit(_) | Cmd::SellLimit(_) | Cmd::BuyStop(_) | Cmd::SellStop(_) | Cmd::Pending { .. } | Cmd::Close { .. } | Cmd::Modify { .. } | Cmd::Cancel { .. })
+    matches!(cmd, Cmd::Buy(_) | Cmd::Sell(_) | Cmd::BuyLimit(_) | Cmd::SellLimit(_) | Cmd::BuyStop(_) | Cmd::SellStop(_) | Cmd::Pending { .. } | Cmd::Close { .. } | Cmd::Modify { .. } | Cmd::Cancel { .. } | Cmd::Ea { .. })
 }
 
 /// Resets the live-trading permission even if the request is cancelled half-way.
