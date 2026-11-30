@@ -101,11 +101,47 @@ Orders on a real account need `--live`. It runs through the same background sess
 (about 25 MB RAM in total). Screenshots are rendered from the app itself
 (`MT5_TUI_SNAPSHOT`, `MT5_TUI_SNAPSHOT_HTML`, `MT5_TUI_MASK`).
 
+## Benchmark
+
+**mt5-rust is measured**: Apple M4 MacBook Air, 16 GB, macOS 27, Exness real account, 30–40 runs
+each, wall time of the whole `mt5` process including startup. **The other rows are estimates**
+from published requirements and user reports (sources below); they were not measured here.
+
+| | mt5-rust | MT5 terminal (Windows) | MT5 for Mac (official Wine bundle) | Python `MetaTrader5` package | Node.js |
+|---|---|---|---|---|---|
+| Runs on | macOS, Linux, Raspberry Pi | Windows | macOS through Wine | Windows only | — |
+| Must also run | nothing | — | Wine + the Windows terminal | the Windows terminal | no official package: a bridge to a running terminal, or a cloud API |
+| Install | **9.3 MB**, one binary | ~200 MB+ | Windows terminal + Wine runtime | terminal + Python | terminal or cloud account |
+| RAM | **~18 MB** session, **~9 MB** chart screen | ~110–135 MB with indicators (user report); 2–8 GB recommended for the machine | terminal + Wine, more than on Windows | terminal + Python runtime | terminal + Node runtime (~50 MB) |
+| CPU when idle | **~0 %** | low | reports of 70–100 %+ on Apple Silicon and Intel | terminal's | terminal's |
+| Quote | **4 ms** | — | — | IPC to the terminal | bridge / network round trip |
+| Positions | **5 ms** | — | — | IPC to the terminal | bridge / network round trip |
+| 500 H1 bars | **102 ms** | — | — | — | — |
+| Log in (new session) | **~1–1.5 s** | — | — | starts the terminal | — |
+| Several accounts | one 18 MB session each | one terminal (copy) each | one Wine terminal each | one terminal each | — |
+| For scripts / AI agents | JSON on stdout, exit codes | MQL5 inside the terminal | MQL5 inside the terminal | Python API | depends on the bridge |
+
+Measure it yourself:
+
+```sh
+time mt5 quote XAUUSD                      # through the running session
+ps -o rss,%cpu,command -p $(pgrep -f "mt5 daemon run")
+```
+
+Sources for the estimates: user-reported terminal RAM
+([MQL5 forum](https://mql5.com/en/forum/5314/665646)); system requirements
+([hw.online](https://hw.online/faq/metatrader-5-pc-installation-setup-guide/),
+[TMGM](https://www.tmgm.com/en/academy/trading-academy/how-to-use-mt5-pc)); MT5 on Mac CPU load
+([MQL5 forum](https://www.mql5.com/en/forum/392379/28662015), [MQL5 forum](https://mql5.com/en/forum/461479));
+the Python package needs a running Windows terminal
+([MQL5 docs](https://www.mql5.com/en/docs/python_metatrader5/mt5initialize_py),
+[MQL5 forum](https://www.mql5.com/en/forum/519788)).
+
 ## Session: log in once
 
 Like the MT5 terminal, `mt5` keeps the account logged in. The first account command starts a
 background session (`mt5 daemon`) that logs in, sends keepalives and reconnects on its own; every
-later command goes through it over a Unix socket. A command then takes ~50–100 ms instead of ~2 s,
+later command goes through it over a Unix socket. A command then takes 5–100 ms instead of ~1.5 s,
 and the password is only needed to start the session.
 
 ```sh

@@ -133,13 +133,15 @@ pub struct Client {
     /// Last bid/ask per symbol id: tick pushes carry only the fields that changed.
     last: Arc<std::sync::Mutex<HashMap<u32, (f64, f64)>>>,
     trade: Arc<std::sync::Mutex<TradeState>>,
+    /// latest full quote of every subscribed symbol (kept by the background tracker)
+    quotes: Arc<std::sync::Mutex<HashMap<u32, Quote>>>,
 }
 
 impl Client {
     /// Open `wss://{host}/terminal` and complete the hello handshake.
     pub async fn connect(host: &str) -> Result<Self> {
         let session = Session::open(host, None).await?;
-        Ok(Client { session, device_id: rand::random(), symbols: Default::default(), account: RwLock::new(None), allow_live: false.into(), subscribed: Default::default(), last: Default::default(), trade: Default::default() })
+        Ok(Client { session, device_id: rand::random(), symbols: Default::default(), account: RwLock::new(None), allow_live: false.into(), subscribed: Default::default(), last: Default::default(), trade: Default::default(), quotes: Default::default() })
     }
 
     /// Resolve a trade server name (or web-terminal URL) and connect.
@@ -182,7 +184,7 @@ impl Client {
     async fn start_trade_tracking(&self) -> Result<()> {
         let mut rx = self.session.subscribe(); // before the snapshot, so nothing is missed
         let st = self.trade.clone();
-        let (symbols, last) = (self.symbols.clone(), self.last.clone());
+        let (symbols, last, quotes) = (self.symbols.clone(), self.last.clone(), self.quotes.clone());
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
@@ -194,7 +196,12 @@ impl Client {
                             let Some(s) = c.by_id.get(&t.symbol_id) else { continue };
                             let (b, a) = t.scaled(s.digits);
                             let prev = l.get(&t.symbol_id).copied().unwrap_or((0.0, 0.0));
-                            l.insert(t.symbol_id, (if b > 0.0 { b } else { prev.0 }, if a > 0.0 { a } else { prev.1 }));
+                            let (b, a) = (if b > 0.0 { b } else { prev.0 }, if a > 0.0 { a } else { prev.1 });
+                            l.insert(t.symbol_id, (b, a));
+                            if b > 0.0 && a > 0.0 {
+                                let k = 10f64.powi(s.digits as i32);
+                                quotes.lock().unwrap().insert(t.symbol_id, Quote { symbol: s.name.clone(), bid: b, ask: a, spread: ((a - b) * k).round() / k, time_ms: t.time_ms });
+                            }
                         }
                     }
                     Ok(f) if f.cmd == cmd::TRADE_TRANSACTION => match records::transactions(&f.payload) {
@@ -336,6 +343,14 @@ impl Client {
 
     /// Current bid/ask: subscribe and wait for the first tick (markets closed → timeout).
     pub async fn quote(&self, symbol: &str, timeout: Duration) -> Result<Quote> {
+        // already streaming in this session: the latest tick is the answer
+        if let Ok(s) = self.symbol(symbol).await {
+            if self.subscribed.lock().unwrap().contains(&s.id) {
+                if let Some(q) = self.quotes.lock().unwrap().get(&s.id).cloned() {
+                    return Ok(q);
+                }
+            }
+        }
         let mut ev = self.events();
         let s = self.subscribe_ticks(&[symbol]).await?.remove(0);
         tokio::time::timeout(timeout, async {
