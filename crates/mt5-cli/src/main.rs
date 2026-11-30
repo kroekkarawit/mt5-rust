@@ -1,0 +1,907 @@
+//! `mt5` — MetaTrader 5 from the shell.
+//!
+//! In a terminal, results are tables; piped (scripts, AI agents) or with `--json`, every command
+//! prints one JSON document (streams: one JSON object per line). Errors are `{"error": ...}` with
+//! exit 1; a rejected order exits 2.
+//!
+//! Accounts are saved once with `mt5 login <name>`; like the MT5 terminal, a background session
+//! (`mt5 daemon`) stays logged in and later commands reuse it.
+
+mod accounts;
+mod daemon;
+mod home;
+mod human;
+mod ta;
+mod tui;
+
+use std::future::Future;
+use std::io::{IsTerminal, Write};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Parser, Subcommand};
+use mt5_client::{discovery, Client, Event, Timeframe, TradeOutcome};
+use serde_json::{json, Value};
+use tokio::io::AsyncWriteExt;
+
+#[derive(Parser, Clone)]
+#[command(name = "mt5", version, about = "MetaTrader 5 without the terminal. Tables for people, JSON for scripts and AI agents.")]
+pub struct Cli {
+    /// Saved account to use (see `mt5 accounts`); default: the one set with `mt5 use`
+    #[arg(short = 'a', long, env = "MT5_ACCOUNT", global = true)]
+    account: Option<String>,
+    /// Trade server name (e.g. Exness-MT5Trial8) or web-terminal host
+    #[arg(long, env = "MT5_SERVER", global = true)]
+    server: Option<String>,
+    #[arg(long, env = "MT5_LOGIN", global = true)]
+    login: Option<u64>,
+    /// Prefer `mt5 login` or MT5_PASSWORD over this flag (shell history)
+    #[arg(long, env = "MT5_PASSWORD", hide_env_values = true, global = true)]
+    password: Option<String>,
+    /// Env file with MT5_* keys instead of a saved account
+    #[arg(long, global = true)]
+    env_file: Option<String>,
+    /// Allow orders on a REAL (non-demo) account
+    #[arg(long, env = "MT5_ALLOW_LIVE", global = true)]
+    live: bool,
+    /// Log in for this one command instead of using the background session
+    #[arg(long, env = "MT5_NO_DAEMON", global = true)]
+    no_daemon: bool,
+    /// JSON output even in a terminal
+    #[arg(long, global = true)]
+    json: bool,
+    /// Pretty-printed JSON
+    #[arg(long, global = true)]
+    pretty: bool,
+    /// No command: open the trading screen (or the add-account wizard the first time)
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand, Clone)]
+pub enum Cmd {
+    // ---------------------------------------------------------------- accounts
+    /// Save an account under a name (asks for the password, checks it once)
+    Login {
+        name: String,
+        /// Read the password from stdin instead of prompting
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Saved accounts: list (default), rename, relogin, delete, use
+    Accounts {
+        #[command(subcommand)]
+        action: Option<AccountsCmd>,
+    },
+    /// Make a saved account the default
+    Use { name: String },
+    /// End an account's session (`--forget` also deletes the saved password)
+    Logout {
+        name: Option<String>,
+        #[arg(long)]
+        forget: bool,
+    },
+    /// Balance, currency, leverage, demo/real
+    Account,
+    /// Balance, equity, floating P/L, open positions and pending orders
+    #[command(visible_alias = "balance")]
+    Summary,
+
+    // ---------------------------------------------------------------- market
+    /// List symbols
+    Symbols {
+        /// Case-insensitive substring filter on name/path
+        #[arg(long)]
+        filter: Option<String>,
+    },
+    /// One symbol with its trading spec (contract size, volume limits)
+    Symbol { name: String },
+    /// Current bid/ask (waits for the next tick)
+    Quote {
+        symbol: String,
+        #[arg(long, default_value_t = 15)]
+        timeout: u64,
+    },
+    /// OHLC bars
+    Bars {
+        symbol: String,
+        #[arg(long, default_value = "H1")]
+        tf: String,
+        #[arg(long, default_value_t = 100)]
+        count: usize,
+        /// Start: YYYY-MM-DD[ HH:MM] or unix seconds (overrides --count)
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Stream ticks
+    Ticks {
+        symbols: Vec<String>,
+        /// Stop after N seconds (0 = forever)
+        #[arg(long, default_value_t = 0)]
+        seconds: u64,
+    },
+    /// Stream every push (ticks of --symbols, trade transactions, trade results)
+    Watch {
+        #[arg(long, value_delimiter = ',')]
+        symbols: Vec<String>,
+        #[arg(long, default_value_t = 0)]
+        seconds: u64,
+    },
+
+    // ---------------------------------------------------------------- trading
+    /// Market buy
+    Buy(OrderArgs),
+    /// Market sell
+    Sell(OrderArgs),
+    /// Pending buy below the market
+    BuyLimit(PendingArgs),
+    /// Pending sell above the market
+    SellLimit(PendingArgs),
+    /// Pending buy above the market (breakout)
+    BuyStop(PendingArgs),
+    /// Pending sell below the market (breakout)
+    SellStop(PendingArgs),
+    /// Open positions
+    Positions,
+    /// One open position
+    Position { ticket: i64 },
+    /// Change SL/TP of a position (0 removes)
+    Modify {
+        ticket: i64,
+        #[arg(long, default_value_t = 0.0)]
+        sl: f64,
+        #[arg(long, default_value_t = 0.0)]
+        tp: f64,
+    },
+    /// Close one position, or many: --all, --symbol, --side buy|sell, --profit, --loss (combinable)
+    Close {
+        ticket: Option<i64>,
+        /// Partial close of a single ticket
+        #[arg(long)]
+        lots: Option<f64>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        symbol: Option<String>,
+        #[arg(long)]
+        side: Option<String>,
+        /// Only positions currently in profit
+        #[arg(long, conflicts_with = "loss")]
+        profit: bool,
+        /// Only positions currently at a loss
+        #[arg(long)]
+        loss: bool,
+    },
+    /// Pending orders
+    Orders,
+    /// Delete a pending order, or many: --all, --symbol
+    Cancel {
+        ticket: Option<i64>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        symbol: Option<String>,
+    },
+    /// Closed deals, with totals
+    History {
+        /// Last N days (ignored when --from is given)
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+        /// YYYY-MM-DD[ HH:MM] or unix seconds, in server time
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Pending order by kind name: buy_limit | sell_limit | buy_stop | sell_stop
+    #[command(hide = true)]
+    Pending {
+        kind: String,
+        #[command(flatten)]
+        args: PendingArgs,
+    },
+
+    /// Full-screen trading view: chart, indicators, watchlist, positions, one-click orders
+    Tui {
+        /// Chart symbol (default XAUUSD)
+        symbol: Option<String>,
+        /// Timeframe (default: the one you used last)
+        #[arg(long)]
+        tf: Option<String>,
+        /// Watchlist symbols, comma separated
+        #[arg(long, value_delimiter = ',')]
+        watch: Vec<String>,
+    },
+
+    // ---------------------------------------------------------------- plumbing
+    /// Search the MetaQuotes directory of ~2,800 MT5 server names
+    Servers { search: Option<String> },
+    /// Find and verify the web-terminal host for a server name, or learn one from a broker's
+    /// web-terminal URL. No login.
+    Probe { server: String },
+    /// Remembered server → host entries
+    Hosts,
+    /// Connect and complete the encrypted handshake (no login)
+    Hello,
+    /// Background session that stays logged in (started automatically)
+    Daemon {
+        #[command(subcommand)]
+        action: DaemonCmd,
+    },
+}
+
+#[derive(Subcommand, Clone)]
+pub enum AccountsCmd {
+    /// List saved accounts and which have a live session
+    List,
+    /// Rename a saved account
+    Rename { from: String, to: String },
+    /// Enter the password again (e.g. after changing it), check it, save it, restart the session
+    Relogin {
+        /// Default: the current account
+        name: Option<String>,
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Delete a saved account and end its session
+    Delete {
+        name: String,
+        /// Do not ask for confirmation
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// Make a saved account the default (same as `mt5 use`)
+    Use { name: String },
+}
+
+#[derive(Subcommand, Clone, Copy)]
+pub enum DaemonCmd {
+    /// Start in the background and log in (no-op if already running)
+    Start,
+    /// Run in the foreground (systemd / launchd)
+    Run,
+    /// Connection state of this account's session
+    Status,
+    /// Log out and stop this account's session
+    Stop,
+    /// Every running session
+    List,
+}
+
+#[derive(clap::Args, Clone)]
+pub struct OrderArgs {
+    symbol: String,
+    lots: f64,
+    /// Stop loss price
+    #[arg(long, default_value_t = 0.0)]
+    sl: f64,
+    /// Take profit price
+    #[arg(long, default_value_t = 0.0)]
+    tp: f64,
+    /// Stop loss as a distance in points from the entry price
+    #[arg(long, conflicts_with = "sl")]
+    sl_points: Option<f64>,
+    /// Take profit as a distance in points from the entry price
+    #[arg(long, conflicts_with = "tp")]
+    tp_points: Option<f64>,
+    #[arg(long, default_value = "")]
+    comment: String,
+    /// Max slippage in points
+    #[arg(long, default_value_t = 20)]
+    deviation: u32,
+}
+
+#[derive(clap::Args, Clone)]
+pub struct PendingArgs {
+    symbol: String,
+    lots: f64,
+    price: f64,
+    #[arg(long, default_value_t = 0.0)]
+    sl: f64,
+    #[arg(long, default_value_t = 0.0)]
+    tp: f64,
+    #[arg(long, default_value = "")]
+    comment: String,
+}
+
+fn load_env_file(path: &std::path::Path, force: bool) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    for (k, v) in accounts::read_env(path) {
+        if k.starts_with("MT5_") && (force || std::env::var_os(&k).is_none()) {
+            std::env::set_var(k, v);
+        }
+    }
+    true
+}
+
+/// Fill MT5_* from (in order) --env-file, -a/--account / MT5_ACCOUNT, ./.env, the default account,
+/// ~/.config/mt5-rust/.env. Runs before clap so `env = ...` defaults see the values.
+fn preload_env(pre: &[String]) -> Result<()> {
+    let flag = |names: &[&str]| -> Option<String> {
+        pre.iter().enumerate().find_map(|(i, a)| {
+            names.iter().find_map(|n| if a == n { pre.get(i + 1).cloned() } else { a.strip_prefix(&format!("{n}=")).map(String::from) })
+        })
+    };
+    if pre.iter().skip(1).find(|a| !a.starts_with('-')).is_some_and(|a| a == "login") {
+        return Ok(()); // credentials come from the flags and the prompt only
+    }
+    if let Some(ef) = flag(&["--env-file"]) {
+        if !load_env_file(std::path::Path::new(&ef), false) {
+            bail!("env file not found: {ef}");
+        }
+        return Ok(());
+    }
+    if let Some(name) = flag(&["-a", "--account"]).or_else(|| std::env::var("MT5_ACCOUNT").ok()) {
+        accounts::valid_name(&name)?;
+        if !load_env_file(&accounts::path(&name), true) {
+            bail!("no saved account {name:?}; add it with `mt5 login {name} --server <server> --login <number>`");
+        }
+        return Ok(());
+    }
+    // a project's own .env counts only if it is an MT5 one
+    if accounts::read_env(std::path::Path::new(".env")).contains_key("MT5_SERVER") {
+        load_env_file(std::path::Path::new(".env"), false);
+        return Ok(());
+    }
+    if let Some(cur) = accounts::current() {
+        load_env_file(&accounts::path(&cur), false);
+        return Ok(());
+    }
+    load_env_file(&accounts::base().join(".env"), false);
+    Ok(())
+}
+
+/// Where command output goes: this process's stdout (tables when `human` is set), or a client
+/// connected to the daemon.
+pub enum Out {
+    Stdout { pretty: bool, human: Option<Box<Cmd>> },
+    Sock(tokio::net::unix::OwnedWriteHalf),
+}
+
+impl Out {
+    pub fn stdout(cli: &Cli) -> Out {
+        let human = !cli.json && !cli.pretty && std::io::stdout().is_terminal();
+        Out::Stdout { pretty: cli.pretty, human: if human { cli.cmd.clone().map(Box::new) } else { None } }
+    }
+
+    /// Write one JSON value. An error means the reader is gone (closed pipe / client hung up).
+    pub async fn emit(&mut self, v: &Value) -> Result<()> {
+        match self {
+            Out::Stdout { pretty, human } => {
+                let text = match human.as_deref().and_then(|c| human::render(c, v)) {
+                    Some(t) => t,
+                    None if *pretty => serde_json::to_string_pretty(v)?,
+                    None => v.to_string(),
+                };
+                let mut o = std::io::stdout().lock();
+                writeln!(o, "{text}")?;
+                o.flush()?;
+            }
+            Out::Sock(w) => {
+                let mut s = v.to_string();
+                s.push('\n');
+                w.write_all(s.as_bytes()).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A logged-in account plus the per-request trading permission.
+pub struct Ctx {
+    pub client: Arc<Client>,
+    pub live: bool,
+    /// Serialises orders so one request's `--live` cannot leak into another's.
+    pub trade_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Clone)]
+pub struct Creds {
+    pub server: String,
+    pub login: u64,
+    pub password: Option<String>,
+}
+
+fn creds(cli: &Cli) -> Result<Creds> {
+    let hint = "no account selected: `mt5 login <name> --server <server> --login <number>`, then `mt5 use <name>` or `-a <name>`";
+    Ok(Creds { server: cli.server.clone().context(hint)?, login: cli.login.context(hint)?, password: cli.password.clone().filter(|p| !p.is_empty()) })
+}
+
+pub async fn login_session(server: &str, login: u64, password: &str) -> Result<Arc<Client>> {
+    let ep = discovery::resolve_server(server).await?;
+    let c = Client::connect(&ep.host).await?;
+    c.login(login, password).await?;
+    let c = Arc::new(c);
+    c.spawn_keepalive(Duration::from_secs(20));
+    Ok(c)
+}
+
+/// Sum of money values without float noise (-3.4799999999999995 → -3.48).
+fn cents(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0 + 0.0 // + 0.0 turns -0.0 into 0.0
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
+#[tokio::main]
+async fn main() {
+    let pre: Vec<String> = std::env::args().collect();
+    let is_daemon = pre.windows(2).any(|w| w[0] == "daemon" && w[1] == "run");
+    let default_log = if is_daemon { "info" } else { "warn" };
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(!is_daemon && std::io::stderr().is_terminal())
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("MT5_LOG").unwrap_or_else(|_| default_log.into()))
+        .init();
+    if let Err(e) = preload_env(&pre) {
+        println!("{}", json!({ "error": format!("{e:#}") }));
+        std::process::exit(1);
+    }
+    let cli = Cli::parse();
+    let code = match run(&cli).await {
+        Ok(c) => c,
+        Err(e) => {
+            if is_daemon {
+                tracing::error!("{e:#}");
+            }
+            if cli.cmd.is_none() && !cli.json && std::io::stdout().is_terminal() {
+                eprintln!("\x1b[31merror:\x1b[0m {e:#}");
+            } else {
+                let _ = Out::stdout(&cli).emit(&json!({ "error": format!("{e:#}") })).await;
+            }
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+async fn run(cli: &Cli) -> Result<i32> {
+    let mut out = Out::stdout(cli);
+    let Some(cmd) = &cli.cmd else {
+        return home::run(cli, None, None, vec![]).await;
+    };
+    match cmd {
+        Cmd::Servers { search } => out.emit(&serde_json::to_value(discovery::list_servers(search.as_deref()).await?)?).await?,
+        Cmd::Hosts => out.emit(&serde_json::to_value(discovery::load_registry())?).await?,
+        Cmd::Probe { server } => out.emit(&serde_json::to_value(discovery::resolve_server(server).await?)?).await?,
+        Cmd::Hello => {
+            let server = cli.server.as_deref().context("set --server")?;
+            let c = Client::connect(&discovery::resolve_server(server).await?.host).await?;
+            out.emit(&json!({ "ok": true, "host": c.host() })).await?;
+            c.logout().await;
+        }
+        Cmd::Daemon { action } => return daemon::command(cli, *action).await,
+        Cmd::Login { name, password_stdin } => {
+            let server = cli.server.clone().context("give --server, e.g. `mt5 login xm --server \"XMGlobal-MT5 8\" --login 12345`")?;
+            let login_no = cli.login.context("give --login <account number>")?;
+            return login(name, &server, login_no, *password_stdin, &mut out).await;
+        }
+        Cmd::Accounts { action } => return accounts_cmd(cli, action.clone().unwrap_or(AccountsCmd::List), &mut out).await,
+        Cmd::Use { name } => {
+            accounts::set_current(name)?;
+            out.emit(&json!({ "current": name })).await?;
+        }
+        Cmd::Logout { name, forget } => {
+            let name = name.clone().or_else(accounts::current).context("which account? `mt5 logout <name>`")?;
+            accounts::valid_name(&name)?;
+            let env = accounts::read_env(&accounts::path(&name));
+            let (server, login) = (env.get("MT5_SERVER").cloned().with_context(|| format!("no saved account {name:?}"))?, env.get("MT5_LOGIN").and_then(|s| s.parse().ok()).unwrap_or(0));
+            let stopped = daemon::stop(&Creds { server, login, password: None }).await;
+            if *forget {
+                accounts::forget(&name)?;
+            }
+            out.emit(&json!({ "account": name, "session_stopped": stopped, "forgotten": forget })).await?;
+        }
+        Cmd::Tui { symbol, tf, watch } => return home::run(cli, symbol.clone(), tf.clone(), watch.clone()).await,
+        _ if cli.no_daemon => {
+            let c = creds(cli)?;
+            let pw = c.password.as_deref().context("no password: use `mt5 login <name>` or set MT5_PASSWORD")?;
+            let client = login_session(&c.server, c.login, pw).await?;
+            let ctx = Ctx { client: client.clone(), live: cli.live, trade_lock: Default::default() };
+            let code = exec(cmd, &ctx, &mut out).await;
+            client.logout().await;
+            return code;
+        }
+        _ => return daemon::forward(cli).await,
+    }
+    Ok(0)
+}
+
+async fn accounts_cmd(cli: &Cli, action: AccountsCmd, out: &mut Out) -> Result<i32> {
+    let saved = |name: &str| -> Result<(String, u64)> {
+        accounts::valid_name(name)?;
+        let env = accounts::read_env(&accounts::path(name));
+        let server = env.get("MT5_SERVER").cloned().with_context(|| format!("no saved account {name:?} (see `mt5 accounts`)"))?;
+        Ok((server, env.get("MT5_LOGIN").and_then(|s| s.parse().ok()).unwrap_or(0)))
+    };
+    match action {
+        AccountsCmd::List => {
+            let mut list = vec![];
+            for a in accounts::list() {
+                let running = daemon::running(&Creds { server: a.server.clone(), login: a.login, password: None }).await;
+                let mut v = serde_json::to_value(&a)?;
+                v["session"] = json!(running);
+                list.push(v);
+            }
+            out.emit(&Value::Array(list)).await?;
+        }
+        AccountsCmd::Use { name } => {
+            accounts::set_current(&name)?;
+            out.emit(&json!({ "ok": true, "message": format!("{name} is now the default account") })).await?;
+        }
+        AccountsCmd::Rename { from, to } => {
+            accounts::rename(&from, &to)?;
+            out.emit(&json!({ "ok": true, "message": format!("renamed {from} → {to}") })).await?;
+        }
+        AccountsCmd::Relogin { name, password_stdin } => {
+            let name = name.or_else(accounts::current).context("which account? `mt5 accounts relogin <name>`")?;
+            let (server, login_no) = saved(&name)?;
+            return login(&name, &server, login_no, password_stdin, out).await;
+        }
+        AccountsCmd::Delete { name, yes } => {
+            let (server, login_no) = saved(&name)?;
+            if !yes {
+                if !std::io::stdin().is_terminal() {
+                    bail!("refusing to delete {name:?} without confirmation: add --yes");
+                }
+                eprint!("Delete saved account {name} ({login_no} on {server}) and its password? [y/N] ");
+                let mut ans = String::new();
+                std::io::stdin().read_line(&mut ans)?;
+                if !matches!(ans.trim(), "y" | "Y" | "yes") {
+                    out.emit(&json!({ "ok": false, "message": "cancelled" })).await?;
+                    return Ok(1);
+                }
+            }
+            // keep the session if another saved name points at the same account
+            let shared = accounts::list().iter().any(|a| a.name != name && a.login == login_no && a.server.eq_ignore_ascii_case(&server));
+            let stopped = !shared && daemon::stop(&Creds { server, login: login_no, password: None }).await;
+            accounts::forget(&name)?;
+            let _ = cli;
+            out.emit(&json!({ "ok": true, "message": format!("deleted {name}{}", if stopped { ", session ended" } else { "" }) })).await?;
+        }
+    }
+    Ok(0)
+}
+
+pub async fn login(name: &str, server: &str, login: u64, from_stdin: bool, out: &mut Out) -> Result<i32> {
+    accounts::valid_name(name)?;
+    let server = server.to_string();
+    // a saved account with the same number on another server is the usual mix-up (real vs demo)
+    let same_number: Vec<String> = accounts::list().into_iter().filter(|a| a.login == login && !a.server.eq_ignore_ascii_case(&server)).map(|a| format!("{} ({})", a.name, a.server)).collect();
+    let hint = |e: &anyhow::Error| -> String {
+        let mut m = format!("{e:#}");
+        if !same_number.is_empty() {
+            m.push_str(&format!(". Note: {login} is saved as {}; a demo account has its own number and password", same_number.join(", ")));
+        }
+        m
+    };
+    let interactive = !from_stdin && std::io::stdin().is_terminal();
+    const TRIES: u32 = 3; // MT5 servers lock an account after a few more failures; stop well before
+    let mut attempt = 0;
+    let (client, password) = loop {
+        attempt += 1;
+        let password = if interactive {
+            rpassword::prompt_password(format!("Password for {login} on {server}: "))?
+        } else {
+            let mut s = String::new();
+            std::io::stdin().read_line(&mut s)?;
+            s.trim_end_matches(['\r', '\n']).to_string()
+        };
+        if password.is_empty() {
+            bail!("empty password");
+        }
+        match login_session(&server, login, &password).await {
+            Ok(c) => break (c, password),
+            Err(e) => {
+                let rejected = matches!(e.downcast_ref::<mt5_client::Error>(), Some(mt5_client::Error::LoginFailed(_)));
+                if rejected && interactive && attempt < TRIES {
+                    eprintln!("{} (try {attempt}/{TRIES})", hint(&e));
+                    continue;
+                }
+                bail!("{}", hint(&e));
+            }
+        }
+    };
+    let acct = client.account().await?;
+    client.logout().await;
+    let creds = Creds { server: server.clone(), login, password: None };
+    daemon::stop(&creds).await; // an old session may hold an old password
+    accounts::save(name, &server, login, &password)?;
+    let first = accounts::current().is_none();
+    if first {
+        accounts::set_current(name)?;
+    }
+    let mut v = json!({ "saved": name, "default": first || accounts::current().as_deref() == Some(name), "account": acct });
+    if !acct.is_demo && name.to_ascii_lowercase().contains("demo") {
+        v["warning"] = json!(format!("{name:?} is a REAL account ({}), not a demo. Rename it: `mt5 logout {name} --forget`, then save it under another name", acct.server));
+    }
+    out.emit(&v).await?;
+    Ok(0)
+}
+
+/// Run one account command against a logged-in session. Returns the exit code.
+pub async fn exec(cmd: &Cmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
+    let c = &ctx.client;
+    match cmd {
+        Cmd::Account => out.emit(&serde_json::to_value(c.account().await?)?).await?,
+        Cmd::Summary => {
+            let a = c.account().await?;
+            let (pos, orders) = c.positions_and_orders().await?;
+            let floating: f64 = pos.iter().map(|x| x.profit).sum();
+            out.emit(&json!({ "account": a, "equity": cents(a.balance + a.credit + floating), "floating_profit": cents(floating), "positions": pos, "orders": orders })).await?;
+        }
+        Cmd::Symbols { filter } => {
+            let f = filter.as_ref().map(|s| s.to_lowercase());
+            let list: Vec<_> = c.symbols().await?.into_iter().filter(|s| f.as_ref().map_or(true, |f| s.name.to_lowercase().contains(f) || s.path.to_lowercase().contains(f))).collect();
+            out.emit(&serde_json::to_value(list)?).await?;
+        }
+        Cmd::Symbol { name } => {
+            let (s, spec) = c.symbol_spec(name).await?;
+            out.emit(&json!({ "symbol": s, "spec": spec })).await?;
+        }
+        Cmd::Quote { symbol, timeout } => out.emit(&serde_json::to_value(c.quote(symbol, Duration::from_secs(*timeout)).await?)?).await?,
+        Cmd::Bars { symbol, tf, count, from, to } => {
+            let tf: Timeframe = tf.parse()?;
+            let bars = match from {
+                Some(f) => {
+                    let from = human::parse_time(f).with_context(|| format!("bad --from {f:?}"))?;
+                    let to = match to {
+                        Some(t) => human::parse_time(t).with_context(|| format!("bad --to {t:?}"))?,
+                        None => now() + 86400,
+                    };
+                    c.candles(symbol, tf, from, to).await?
+                }
+                None => c.last_candles(symbol, tf, *count).await?,
+            };
+            out.emit(&serde_json::to_value(bars)?).await?;
+        }
+        Cmd::Ticks { symbols, seconds } => {
+            let mut ev = c.events();
+            let names: Vec<&str> = symbols.iter().map(String::as_str).collect();
+            let wanted: Vec<String> = c.subscribe_ticks(&names).await?.into_iter().map(|s| s.name).collect();
+            return stream(&mut ev, *seconds, Some(&wanted), out).await;
+        }
+        Cmd::Watch { symbols, seconds } => {
+            let mut ev = c.events();
+            if !symbols.is_empty() {
+                let names: Vec<&str> = symbols.iter().map(String::as_str).collect();
+                c.subscribe_ticks(&names).await?;
+            }
+            return stream(&mut ev, *seconds, None, out).await;
+        }
+        Cmd::Positions => out.emit(&serde_json::to_value(c.positions_and_orders().await?.0)?).await?,
+        Cmd::Position { ticket } => {
+            let p = c.positions_and_orders().await?.0.into_iter().find(|p| p.ticket == *ticket).with_context(|| format!("no open position {ticket}"))?;
+            out.emit(&serde_json::to_value(p)?).await?;
+        }
+        Cmd::Orders => out.emit(&serde_json::to_value(c.positions_and_orders().await?.1)?).await?,
+        Cmd::History { days, from, to } => {
+            let from = match from {
+                Some(f) => human::parse_time(f).with_context(|| format!("bad --from {f:?}"))?,
+                None => now() - days * 86400,
+            };
+            let to = match to {
+                Some(t) => human::parse_time(t).with_context(|| format!("bad --to {t:?}"))?,
+                None => now() + 86400,
+            };
+            let (deals, orders) = c.history(from, to).await?;
+            let trades: Vec<_> = deals.iter().filter(|d| !d.symbol.is_empty()).collect();
+            let closes: Vec<_> = trades.iter().filter(|d| matches!(d.entry, 1 | 3)).collect();
+            let summary = json!({
+                "trades": closes.len(),
+                "won": closes.iter().filter(|d| d.profit > 0.0).count(),
+                "lost": closes.iter().filter(|d| d.profit < 0.0).count(),
+                "trade_profit": cents(trades.iter().map(|d| d.profit).sum::<f64>()),
+                "balance_ops": cents(deals.iter().filter(|d| d.symbol.is_empty()).map(|d| d.profit).sum::<f64>()),
+            });
+            out.emit(&json!({ "from": from, "to": to, "summary": summary, "deals": deals, "orders": orders })).await?;
+        }
+        Cmd::Buy(a) | Cmd::Sell(a) => {
+            let side = if matches!(cmd, Cmd::Buy(_)) { "buy" } else { "sell" };
+            let (mut sl, mut tp) = (a.sl, a.tp);
+            if a.sl_points.is_some() || a.tp_points.is_some() {
+                let s = c.symbol(&a.symbol).await?;
+                let q = c.quote(&s.name, Duration::from_secs(10)).await?;
+                let pt = 10f64.powi(-(s.digits as i32));
+                let round = |x: f64| (x / pt).round() * pt;
+                let (entry, dir) = if side == "buy" { (q.ask, 1.0) } else { (q.bid, -1.0) };
+                if let Some(p) = a.sl_points {
+                    sl = round(entry - dir * p * pt);
+                }
+                if let Some(p) = a.tp_points {
+                    tp = round(entry + dir * p * pt);
+                }
+            }
+            let (sym, comment, lots, dev) = (a.symbol.clone(), a.comment.clone(), a.lots, a.deviation);
+            return trade(ctx, out, move |c| async move { c.market_order(&sym, side, lots, sl, tp, &comment, dev).await }).await;
+        }
+        Cmd::BuyLimit(p) | Cmd::SellLimit(p) | Cmd::BuyStop(p) | Cmd::SellStop(p) | Cmd::Pending { args: p, .. } => {
+            let kind = match cmd {
+                Cmd::BuyLimit(_) => "buy_limit".to_string(),
+                Cmd::SellLimit(_) => "sell_limit".to_string(),
+                Cmd::BuyStop(_) => "buy_stop".to_string(),
+                Cmd::SellStop(_) => "sell_stop".to_string(),
+                Cmd::Pending { kind, .. } => kind.clone(),
+                _ => unreachable!(),
+            };
+            let p = p.clone();
+            return trade(ctx, out, move |c| async move { c.pending_order(&p.symbol, &kind, p.lots, p.price, p.sl, p.tp, &p.comment).await }).await;
+        }
+        Cmd::Modify { ticket, sl, tp } => {
+            let (t, sl, tp) = (*ticket, *sl, *tp);
+            return trade(ctx, out, move |c| async move { c.modify_position(t, sl, tp).await }).await;
+        }
+        Cmd::Close { ticket: Some(t), lots, all, symbol, side, profit, loss } => {
+            if *all || symbol.is_some() || side.is_some() || *profit || *loss {
+                bail!("give either a ticket or filters (--all/--symbol/--side/--profit/--loss), not both");
+            }
+            let (t, l) = (*t, *lots);
+            return trade(ctx, out, move |c| async move { c.close_position(t, l).await }).await;
+        }
+        Cmd::Close { ticket: None, lots, all, symbol, side, profit, loss } => {
+            if lots.is_some() {
+                bail!("--lots needs a single ticket");
+            }
+            if !(*all || symbol.is_some() || side.is_some() || *profit || *loss) {
+                bail!("close what? give a ticket, or --all / --symbol X / --side buy|sell / --profit / --loss");
+            }
+            let sym = match symbol {
+                Some(s) => Some(c.symbol(s).await?.name),
+                None => None,
+            };
+            let side = side.as_ref().map(|s| s.to_ascii_uppercase());
+            if side.as_deref().is_some_and(|s| s != "BUY" && s != "SELL") {
+                bail!("--side must be buy or sell");
+            }
+            let targets: Vec<_> = c
+                .positions_and_orders()
+                .await?
+                .0
+                .into_iter()
+                .filter(|p| sym.as_ref().map_or(true, |s| *s == p.symbol))
+                .filter(|p| side.as_deref().map_or(true, |s| s == p.side))
+                .filter(|p| !*profit || p.profit > 0.0)
+                .filter(|p| !*loss || p.profit < 0.0)
+                .collect();
+            let results = locked(ctx, move |c| async move {
+                let mut res = vec![];
+                for p in targets {
+                    let r = c.close_position(p.ticket, None).await;
+                    res.push((p, r));
+                }
+                Ok(res)
+            })
+            .await?;
+            let mut failed = false;
+            let mut list = vec![];
+            for (p, r) in results {
+                let r = match r {
+                    Ok(o) => {
+                        failed |= !o.ok;
+                        serde_json::to_value(o)?
+                    }
+                    Err(e) => {
+                        failed = true;
+                        json!({ "ok": false, "retcode": 0, "retcode_name": "ERROR", "comment": e.to_string() })
+                    }
+                };
+                list.push(json!({ "ticket": p.ticket, "symbol": p.symbol, "side": p.side, "volume": p.volume, "profit": p.profit, "result": r }));
+            }
+            out.emit(&Value::Array(list)).await?;
+            return Ok(if failed { 2 } else { 0 });
+        }
+        Cmd::Cancel { ticket: Some(t), all, symbol } => {
+            if *all || symbol.is_some() {
+                bail!("give either a ticket or --all/--symbol, not both");
+            }
+            let t = *t;
+            return trade(ctx, out, move |c| async move { c.cancel_order(t).await }).await;
+        }
+        Cmd::Cancel { ticket: None, all, symbol } => {
+            if !*all && symbol.is_none() {
+                bail!("cancel what? give a ticket, or --all / --symbol X");
+            }
+            let sym = match symbol {
+                Some(s) => Some(c.symbol(s).await?.name),
+                None => None,
+            };
+            let targets: Vec<_> = c.positions_and_orders().await?.1.into_iter().filter(|o| sym.as_ref().map_or(true, |s| *s == o.symbol)).collect();
+            let results = locked(ctx, move |c| async move {
+                let mut res = vec![];
+                for o in targets {
+                    let r = c.cancel_order(o.ticket).await;
+                    res.push((o, r));
+                }
+                Ok(res)
+            })
+            .await?;
+            let mut failed = false;
+            let mut list = vec![];
+            for (o, r) in results {
+                let r = match r {
+                    Ok(x) => {
+                        failed |= !x.ok;
+                        serde_json::to_value(x)?
+                    }
+                    Err(e) => {
+                        failed = true;
+                        json!({ "ok": false, "retcode": 0, "retcode_name": "ERROR", "comment": e.to_string() })
+                    }
+                };
+                list.push(json!({ "ticket": o.ticket, "symbol": o.symbol, "type": o.order_type, "result": r }));
+            }
+            out.emit(&Value::Array(list)).await?;
+            return Ok(if failed { 2 } else { 0 });
+        }
+        Cmd::Login { .. } | Cmd::Accounts { .. } | Cmd::Use { .. } | Cmd::Logout { .. } | Cmd::Servers { .. } | Cmd::Probe { .. } | Cmd::Hosts | Cmd::Hello | Cmd::Daemon { .. } | Cmd::Tui { .. } => bail!("not an account command"),
+    }
+    Ok(0)
+}
+
+/// Orders change state on the server: the daemon never abandons them half-way.
+pub fn is_trade(cmd: &Cmd) -> bool {
+    matches!(cmd, Cmd::Buy(_) | Cmd::Sell(_) | Cmd::BuyLimit(_) | Cmd::SellLimit(_) | Cmd::BuyStop(_) | Cmd::SellStop(_) | Cmd::Pending { .. } | Cmd::Close { .. } | Cmd::Modify { .. } | Cmd::Cancel { .. })
+}
+
+/// Resets the live-trading permission even if the request is cancelled half-way.
+struct LiveReset(Arc<Client>);
+impl Drop for LiveReset {
+    fn drop(&mut self) {
+        self.0.allow_live_trading(false);
+    }
+}
+
+/// Run `f` holding the trade lock, with this request's live permission.
+async fn locked<T, F, Fut>(ctx: &Ctx, f: F) -> Result<T>
+where
+    F: FnOnce(Arc<Client>) -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let _lock = ctx.trade_lock.lock().await;
+    let _reset = LiveReset(ctx.client.clone());
+    ctx.client.allow_live_trading(ctx.live);
+    f(ctx.client.clone()).await
+}
+
+async fn trade<F, Fut>(ctx: &Ctx, out: &mut Out, f: F) -> Result<i32>
+where
+    F: FnOnce(Arc<Client>) -> Fut,
+    Fut: Future<Output = mt5_client::Result<TradeOutcome>>,
+{
+    let outcome = locked(ctx, move |c| async move { Ok(f(c).await?) }).await?;
+    out.emit(&serde_json::to_value(&outcome)?).await?;
+    Ok(if outcome.ok { 0 } else { 2 })
+}
+
+/// Event stream. `ticks_of`: only ticks of these symbols; `None`: every event.
+async fn stream(ev: &mut mt5_client::client::Events, seconds: u64, ticks_of: Option<&[String]>, out: &mut Out) -> Result<i32> {
+    let until = (seconds > 0).then(|| tokio::time::Instant::now() + Duration::from_secs(seconds));
+    loop {
+        let next = match until {
+            Some(t) => match tokio::time::timeout_at(t, ev.recv()).await {
+                Ok(e) => e,
+                Err(_) => return Ok(0),
+            },
+            None => ev.recv().await,
+        };
+        let e = match next {
+            None | Some(Event::Disconnected) => return Err(anyhow!("connection closed")),
+            Some(e) => e,
+        };
+        let keep = match (&e, ticks_of) {
+            (_, None) => true,
+            (Event::Tick(q), Some(names)) => names.iter().any(|n| *n == q.symbol),
+            _ => false,
+        };
+        if keep && out.emit(&serde_json::to_value(&e)?).await.is_err() {
+            return Ok(0); // reader went away
+        }
+    }
+}

@@ -1,0 +1,168 @@
+# mt5-rust
+
+MetaTrader 5 without the terminal: a Rust client for the MT5 **Web Terminal** protocol
+(`wss://<broker-host>/terminal`), with a JSON-first CLI meant for scripts and AI agents.
+No Windows, no Wine, no EA bridge. Runs on macOS, Linux and a Raspberry Pi.
+
+![mt5 trading screen: XAUUSD H1 with MA overlays, market watch, positions and TP line](docs/screenshots/main.png)
+
+> Unofficial. MetaQuotes does not document or endorse this protocol, and it can change with any
+> server build. Use a demo account first. Orders on a real account are refused unless you pass
+> `--live` / `MT5_ALLOW_LIVE=1`.
+
+## Crates
+
+| crate | what |
+|---|---|
+| `mt5-proto` | Pure codec: AES-256-CBC framing, request builders, record parsers. No I/O, unit-tested. |
+| `mt5-client` | Async (tokio) session: handshake, login, request/reply matching, push events, trading. |
+| `mt5-cli` | `mt5` binary. One JSON document per command, NDJSON for streams, `{"error":..}` + exit 1 on failure, exit 2 when a trade is rejected. |
+
+## Quick start
+
+```sh
+cargo install --path crates/mt5-cli   # puts `mt5` on your PATH (~/.cargo/bin)
+mt5                                   # first time: add-account wizard; then: the trading screen
+```
+
+Inside the screen, `a` lists your accounts with their session status, Enter switches, `n` adds one.
+Everything is also a plain command:
+
+```sh
+
+mt5 login xm --server "XMGlobal-MT5 8" --login 12345678   # asks the password, checks it, saves it
+mt5 login demo --server Exness-MT5Trial8 --login 1234567
+mt5 accounts                     # saved accounts and live sessions
+mt5 use demo                     # default account (or -a xm on any command)
+mt5 accounts rename demo exness-demo
+mt5 accounts relogin xm          # new password: check it, save it, restart the session
+mt5 accounts delete xm           # asks first; scripts pass --yes
+
+mt5 balance                      # balance, equity, floating P/L, positions, orders
+mt5 quote XAUUSD                 # prefix match → XAUUSDm on Exness
+mt5 bars XAUUSD --tf H1 --from 2026-11-01 --to 2026-11-15
+mt5 ticks XAUUSD --seconds 30
+
+mt5 buy XAUUSD 0.01 --sl 3600 --tp 3800
+mt5 sell XAUUSD 0.01 --sl-points 500 --tp-points 1000      # SL/TP as a distance from entry
+mt5 buy-limit XAUUSD 0.01 3600 --sl 3580 --tp 3650          # also sell-limit, buy-stop, sell-stop
+mt5 positions | mt5 position <ticket> | mt5 orders
+mt5 modify <ticket> --sl 3650 --tp 3720
+mt5 close <ticket> [--lots 0.01]
+mt5 close --all                  # or combine: --symbol XAUUSD --side buy --profit / --loss
+mt5 cancel <ticket> | mt5 cancel --all [--symbol XAUUSD]
+mt5 history --from 2026-11-01 --to 2026-11-30              # deals + trades/won/lost/profit totals
+```
+
+In a terminal the output is tables; piped, or with `--json`, it is JSON (one document per command,
+NDJSON for streams), so scripts and AI agents need no flag. Errors: `{"error": ...}`, exit 1; a
+rejected order: exit 2. Passwords live in `~/.config/mt5-rust/accounts/<name>.env` (0600).
+
+Logs go to stderr (`MT5_LOG=mt5_client=debug`), data to stdout.
+
+## Trading screen
+
+```sh
+mt5                        # the last account and chart you used (first run: add-account wizard)
+mt5 --live                 # allow orders on a REAL account
+mt5 -a xm tui GOLD --tf M15 --watch GOLD,EURUSD,BTCUSD
+```
+
+Candlestick chart with your entries, SL / TP (with their $ result) and pending orders as lines,
+MA / EMA / Bollinger overlays, RSI / MACD / ATR pane, market watch with live ticks, positions /
+orders / 30-day history. It remembers symbol, timeframe, zoom, indicators and lots per account.
+
+| | |
+|---|---|
+| ![New order ticket](docs/screenshots/order.png) | ![Stop loss / take profit editor with estimated P/L](docs/screenshots/sltp.png) |
+| **`b` / `s`** order ticket: type the lots or ↑↓, Enter | **`e`** SL / TP of a position, with ≈ profit / loss before you save |
+| ![Measuring a move with the crosshair ruler](docs/screenshots/ruler.png) | ![Account switcher with session status](docs/screenshots/accounts.png) |
+| **`x`** crosshair; click, click again (or drag) to measure price, %, points, bars, time | **`a`** accounts and their sessions; Enter switches, `n` adds one |
+
+| key | action |
+|---|---|
+| `b` / `s` | buy / sell at market: order ticket with lots |
+| `e` | SL / TP of the selected position (`p` pastes the price locked with the crosshair) |
+| `c` | close the selected position (Orders tab: cancel the selected order) |
+| `C` / `P` / `L` | close all / all winners / all losers (always asks) |
+| `1`–`9` | M1 M5 M15 M30 H1 H4 D1 W1 MN1 |
+| `Shift+←` `Shift+→`, `+` `-`, mouse wheel | more / fewer candles (thinner / wider) |
+| `↑` `↓` | stretch / squeeze the price axis |
+| `←` `→` `PgUp` `PgDn` | scroll back in time (older bars load on demand) |
+| `End` / `Home` | back to now / reset zoom and scale |
+| `x`, mouse | crosshair and ruler |
+| `i` / `o` | cycle overlay MA → EMA → BB / oscillator RSI → MACD → ATR |
+| `a` | accounts: switch, add |
+| `Tab`, `Enter` | focus chart / watchlist / bottom panel, open symbol |
+| `h` | Positions / Orders / History |
+| `r` / `q` | reload / quit |
+
+Orders on a real account need `--live`. It runs through the same background session as the CLI
+(about 25 MB RAM in total). Screenshots are rendered from the app itself
+(`MT5_TUI_SNAPSHOT`, `MT5_TUI_SNAPSHOT_HTML`, `MT5_TUI_MASK`).
+
+## Session: log in once
+
+Like the MT5 terminal, `mt5` keeps the account logged in. The first account command starts a
+background session (`mt5 daemon`) that logs in, sends keepalives and reconnects on its own; every
+later command goes through it over a Unix socket. A command then takes ~50–100 ms instead of ~2 s,
+and the password is only needed to start the session.
+
+```sh
+mt5 quote XAUUSD          # starts the session if needed (one login)
+mt5 positions             # reuses it
+mt5 daemon status         # connected?, reconnects, account
+mt5 daemon list           # every running session (one per account)
+mt5 daemon stop           # log out
+mt5 --no-daemon account   # one-off login, no session
+```
+
+- One session per account: `~/.config/mt5-rust/run/<login>@<server>.sock` (dir 0700, socket 0600)
+  and `.log` next to it. Several programs and streams can share it at once.
+- `--live` is decided per command, never stored in the session.
+- If the server rejects the password, the session stops trying (no lockout from retries) and
+  reports the error until `mt5 daemon stop`.
+- Times (ticks, bars, deals) are the broker's server clock, as in MT5: Exness = UTC, XM = UTC+2/+3.
+
+On a Raspberry Pi, run it under systemd so it survives reboots:
+
+```ini
+# ~/.config/systemd/user/mt5@.service   →  systemctl --user enable --now mt5@xm
+[Service]
+EnvironmentFile=%h/.config/mt5-rust/%i.env
+ExecStart=%h/.cargo/bin/mt5 daemon run
+Restart=on-failure
+RestartSec=30
+[Install]
+WantedBy=default.target
+```
+
+## Brokers
+
+Any broker that offers the MT5 **WebTerminal** works; the wire protocol is the same everywhere.
+What differs is the host: since 2023 each broker serves its own terminal on its own domain, and
+MetaQuotes publishes server names but not hosts. `mt5` finds them by built-in patterns (Exness,
+HFM), the MetaQuotes demo (`MetaQuotes-Demo`), and a registry of every host it has verified
+(`~/.config/mt5-rust/hosts.json`). For any other broker, copy the "Web Terminal" link from the
+broker's site once: `mt5 probe <link>`.
+
+Handshake verified live on: Exness (build 6230), HF Markets (build 6140), MetaQuotes-Demo (build 6361),
+XM (build 5660; `XMGlobal-MT5 N` → `mt5-N.xm-bz.com`, found via the server picker on `mt5.xm.com`).
+
+## Status
+
+| area | state |
+|---|---|
+| host discovery, hello handshake | verified live (Exness, HFM, MetaQuotes; builds 6140–6361) |
+| login, account, symbols, quote, bars, ticks, positions, history | verified live (Exness and XM real accounts, read-only) |
+| market/pending orders, SL/TP, modify, close, close-all, cancel | verified live (Exness real account, 0.01 lots) |
+| positions / orders kept current from server trade events | verified live |
+| persistent session (daemon), shared by many commands | verified live (Exness + XM side by side) |
+| auto-reconnect after a dropped connection | implemented, not yet seen happen live |
+
+## Credits
+
+Protocol layouts were cross-checked against these MIT-licensed projects, which did the original
+reverse engineering: [cloudQuant/pymt5](https://github.com/cloudQuant/pymt5),
+[rhamaxv/mt5direct](https://github.com/rhamaxv/mt5direct),
+[neverlock/rustmt5](https://github.com/neverlock/rustmt5).

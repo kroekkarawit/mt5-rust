@@ -1,0 +1,2080 @@
+//! `mt5 tui`: a terminal trading screen. Candlestick chart with indicators, watchlist, positions /
+//! orders / history, one-click trading. Everything goes through the account's background session,
+//! so the live-trading guard and the order lock are the same as for the CLI.
+
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use crossterm::event::{Event as TermEvent, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use futures_util::StreamExt;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::symbols::Marker;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::canvas::{Canvas, Line as CLine};
+use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState};
+use ratatui::Frame;
+use serde_json::Value;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+use crate::{accounts, daemon, human, ta, Creds};
+
+/// Why the screen closed.
+pub enum Exit {
+    Quit,
+    /// Open this saved account instead.
+    Switch(String),
+    /// Run the add-account wizard.
+    Add,
+}
+
+const TFS: [&str; 9] = ["M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1", "MN1"];
+const TF_SECS: [i64; 9] = [60, 300, 900, 1800, 3600, 14400, 86400, 0, 0]; // W1/MN1: no live bar roll
+const LOAD: usize = 800;
+/// Horizontal zoom levels: (screen cells per candle, bars per candle). Zooming out makes the
+/// candles thinner, down to half a cell; bars are never merged (switch timeframe for more history).
+const ZOOMS: [(u16, usize); 5] = [(6, 1), (4, 1), (3, 1), (2, 1), (1, 1)];
+const ZOOM_DEFAULT: usize = 3;
+const DEFAULT_WATCH: [&str; 7] = ["XAUUSD", "GOLD", "EURUSD", "GBPUSD", "USDJPY", "BTCUSD", "US30"];
+
+const UP: Color = Color::Rgb(38, 166, 154);
+const DOWN: Color = Color::Rgb(239, 83, 80);
+const DIM: Color = Color::DarkGray;
+
+#[derive(Clone, Copy, Debug)]
+struct Bar {
+    t: i64,
+    o: f64,
+    h: f64,
+    l: f64,
+    c: f64,
+}
+
+/// What the screen remembers per account between runs (`~/.config/mt5-rust/view/<account>.json`).
+#[derive(serde::Serialize, serde::Deserialize, Default, PartialEq, Clone)]
+#[serde(default)]
+struct View {
+    symbol: Option<String>,
+    tf: Option<String>,
+    zoom: Option<usize>,
+    vscale: Option<f64>,
+    overlay: Option<usize>,
+    osc: Option<usize>,
+    lots: Option<f64>,
+    tab: Option<usize>,
+    watch: Vec<String>,
+    crosshair: Option<bool>,
+}
+
+const OVERLAYS: [Overlay; 4] = [Overlay::None, Overlay::Sma, Overlay::Ema, Overlay::Bands];
+const OSCS: [Osc; 4] = [Osc::None, Osc::Rsi, Osc::Macd, Osc::Atr];
+
+fn view_path(account: &str) -> std::path::PathBuf {
+    accounts::base().join("view").join(format!("{account}.json"))
+}
+
+fn load_view(account: &str) -> View {
+    std::fs::read_to_string(view_path(account)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Overlay {
+    None,
+    Sma,
+    Ema,
+    Bands,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Osc {
+    None,
+    Rsi,
+    Macd,
+    Atr,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Focus {
+    Chart,
+    Watch,
+    Bottom,
+}
+
+struct WatchItem {
+    name: String,
+    digits: u32,
+    bid: f64,
+    ask: f64,
+    up: Option<bool>,
+}
+
+enum Msg {
+    Spec { name: String, digits: u32, min: f64, step: f64 },
+    Watch(Vec<(String, u32)>),
+    Bars { sym: String, tf: usize, bars: Vec<Bar>, older: bool },
+    Summary(Value),
+    History(Vec<Value>),
+    Tick(Value),
+    Done(String, bool),
+    Err(String),
+    Accounts(Vec<(accounts::Entry, bool)>),
+}
+
+struct App {
+    creds: Creds,
+    live: bool,
+    account_name: String,
+    tx: UnboundedSender<Msg>,
+    symbol: String,
+    digits: u32,
+    lot_min: f64,
+    lot_step: f64,
+    lots: f64,
+    tf: usize,
+    bars: Vec<Bar>,
+    loading_older: bool,
+    no_more: bool,
+    scroll: usize,
+    zoom: usize,
+    /// vertical stretch of the price axis (1 = fit visible bars)
+    vscale: f64,
+    /// raw bars on screen at the last draw (to know how much history to keep loaded)
+    view: std::cell::Cell<usize>,
+    /// `x`: crosshair follows the mouse over the chart
+    cross_on: bool,
+    /// mouse position over the chart (while the crosshair is on)
+    cross: Option<(u16, u16)>,
+    /// ruler: first click locks `ruler_a`, the second click (or the end of a drag) fixes `ruler_b`;
+    /// points are (bar time, price) so they stay put while zooming and scrolling
+    ruler_a: Option<(i64, f64)>,
+    ruler_b: Option<(i64, f64)>,
+    drag_from: Option<(u16, u16)>,
+    /// chart geometry from the last draw, to turn screen cells into bars and prices
+    geom: std::cell::RefCell<Option<Geom>>,
+    overlay: Overlay,
+    osc: Osc,
+    watch: Vec<WatchItem>,
+    watch_state: TableState,
+    stream: Option<tokio::task::JoinHandle<()>>,
+    summary: Option<Value>,
+    history: Vec<Value>,
+    tab: usize,
+    bottom_state: TableState,
+    focus: Focus,
+    status: Option<(String, bool, Instant)>,
+    confirm: Option<(String, Vec<String>)>,
+    /// SL/TP editor for an open position
+    edit: Option<Edit>,
+    /// Order ticket for `b`/`s`: (side, lots as typed)
+    ticket: Option<(&'static str, String)>,
+    accts: Option<Vec<(accounts::Entry, bool)>>,
+    accts_state: TableState,
+    /// last saved view (to write only on change)
+    saved: View,
+    exit: Exit,
+    quit: bool,
+}
+
+fn spawn<F>(tx: &UnboundedSender<Msg>, fut: F)
+where
+    F: std::future::Future<Output = Msg> + Send + 'static,
+{
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let _ = tx.send(fut.await);
+    });
+}
+
+fn bars_from(v: &Value) -> Vec<Bar> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|b| Some(Bar { t: b.get("time")?.as_i64()?, o: b.get("open")?.as_f64()?, h: b.get("high")?.as_f64()?, l: b.get("low")?.as_f64()?, c: b.get("close")?.as_f64()? }))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn args(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+fn fmt_px(x: f64, digits: u32) -> String {
+    format!("{x:.0$}", digits as usize)
+}
+
+fn lot_decimals(step: f64) -> usize {
+    let mut d = 0;
+    let mut s = step;
+    while d < 4 && (s - s.round()).abs() > 1e-9 {
+        s *= 10.0;
+        d += 1;
+    }
+    d
+}
+
+impl App {
+    fn info(&mut self, s: impl Into<String>, err: bool) {
+        self.status = Some((s.into(), err, Instant::now()));
+    }
+
+    fn is_demo(&self) -> bool {
+        self.summary.as_ref().and_then(|s| s.pointer("/account/is_demo")).and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    fn positions(&self) -> Vec<Value> {
+        self.summary.as_ref().and_then(|s| s.get("positions")).and_then(Value::as_array).cloned().unwrap_or_default()
+    }
+
+    fn currency(&self) -> String {
+        self.summary.as_ref().and_then(|s| s.pointer("/account/currency")).and_then(Value::as_str).unwrap_or("").to_string()
+    }
+
+    /// "+$6.66" / "-5.00 EUR"
+    fn money(&self, v: f64) -> String {
+        let ccy = self.currency();
+        let sign = if v < 0.0 { "-" } else { "+" };
+        if ccy == "USD" || ccy.is_empty() { format!("{sign}${:.2}", v.abs()) } else { format!("{sign}{:.2} {ccy}", v.abs()) }
+    }
+
+    /// Profit of an open position if it closed at `price` (no swap/commission).
+    fn pnl_at(&self, p: &Value, price: f64) -> Option<f64> {
+        let f = |k: &str| p[k].as_f64().unwrap_or(0.0);
+        let dir = if p["side"].as_str() == Some("BUY") { 1.0 } else { -1.0 };
+        let per_unit = dir * f("volume") * f("contract_size");
+        if per_unit == 0.0 || price <= 0.0 {
+            return None;
+        }
+        // value of one unit of the quote currency in the account currency
+        let sym = p["symbol"].as_str().unwrap_or("");
+        let base: String = sym.chars().take_while(|c| c.is_ascii_uppercase()).collect();
+        let quote_is_ccy = base.len() == 6 && base[3..] == self.currency();
+        let k = if quote_is_ccy || self.currency().is_empty() {
+            1.0
+        } else {
+            // learn it from the position's current profit (needs a move big enough to measure)
+            let now = (f("price_current") - f("price_open")) * per_unit;
+            if f("profit").abs() >= 1.0 && now.abs() > 1e-9 { f("profit") / now } else { return None }
+        };
+        Some((price - f("price_open")) * per_unit * k)
+    }
+
+    fn orders(&self) -> Vec<Value> {
+        self.summary.as_ref().and_then(|s| s.get("orders")).and_then(Value::as_array).cloned().unwrap_or_default()
+    }
+
+    fn load_symbol(&mut self, name: &str) {
+        let c = self.creds.clone();
+        let name = name.to_string();
+        spawn(&self.tx, async move {
+            match daemon::run_json(&c, args(&["symbol", &name]), false).await {
+                Ok((v, _)) => {
+                    let v = v.into_iter().next().unwrap_or_default();
+                    Msg::Spec {
+                        name: v.pointer("/symbol/name").and_then(Value::as_str).unwrap_or(&name).to_string(),
+                        digits: v.pointer("/symbol/digits").and_then(Value::as_u64).unwrap_or(2) as u32,
+                        min: v.pointer("/spec/volume_min").and_then(Value::as_f64).unwrap_or(0.01),
+                        step: v.pointer("/spec/volume_step").and_then(Value::as_f64).unwrap_or(0.01),
+                    }
+                }
+                Err(e) => Msg::Err(format!("{name}: {e}")),
+            }
+        });
+    }
+
+    fn load_bars(&mut self) {
+        self.bars.clear();
+        self.scroll = 0;
+        self.no_more = false;
+        self.loading_older = false;
+        let (c, sym, tf) = (self.creds.clone(), self.symbol.clone(), self.tf);
+        spawn(&self.tx, async move {
+            match daemon::run_json(&c, args(&["bars", &sym, "--tf", TFS[tf], "--count", &LOAD.to_string()]), false).await {
+                Ok((v, _)) => Msg::Bars { sym, tf, bars: bars_from(&v.into_iter().next().unwrap_or_default()), older: false },
+                Err(e) => Msg::Err(format!("bars: {e}")),
+            }
+        });
+    }
+
+    fn refresh_last_bars(&self) {
+        let (c, sym, tf) = (self.creds.clone(), self.symbol.clone(), self.tf);
+        spawn(&self.tx, async move {
+            match daemon::run_json(&c, args(&["bars", &sym, "--tf", TFS[tf], "--count", "3"]), false).await {
+                Ok((v, _)) => Msg::Bars { sym, tf, bars: bars_from(&v.into_iter().next().unwrap_or_default()), older: false },
+                Err(e) => Msg::Err(format!("bars: {e}")),
+            }
+        });
+    }
+
+    fn load_older(&mut self) {
+        if self.loading_older || self.no_more || self.bars.is_empty() {
+            return;
+        }
+        self.loading_older = true;
+        let first = self.bars[0].t;
+        let span = TF_SECS[self.tf].max(86400) * LOAD as i64;
+        let (c, sym, tf) = (self.creds.clone(), self.symbol.clone(), self.tf);
+        spawn(&self.tx, async move {
+            let (from, to) = ((first - span).to_string(), (first - 1).to_string());
+            match daemon::run_json(&c, args(&["bars", &sym, "--tf", TFS[tf], "--from", &from, "--to", &to]), false).await {
+                Ok((v, _)) => Msg::Bars { sym, tf, bars: bars_from(&v.into_iter().next().unwrap_or_default()), older: true },
+                Err(e) => Msg::Err(format!("older bars: {e}")),
+            }
+        });
+    }
+
+    fn refresh_summary(&self) {
+        let c = self.creds.clone();
+        spawn(&self.tx, async move {
+            match daemon::run_json(&c, args(&["summary"]), false).await {
+                Ok((v, _)) => Msg::Summary(v.into_iter().next().unwrap_or_default()),
+                Err(e) => Msg::Err(format!("summary: {e}")),
+            }
+        });
+    }
+
+    fn refresh_history(&self) {
+        let c = self.creds.clone();
+        spawn(&self.tx, async move {
+            match daemon::run_json(&c, args(&["history", "--days", "30"]), false).await {
+                Ok((v, _)) => {
+                    let mut deals: Vec<Value> = v.into_iter().next().and_then(|x| x.get("deals").and_then(Value::as_array).cloned()).unwrap_or_default();
+                    deals.reverse();
+                    Msg::History(deals)
+                }
+                Err(e) => Msg::Err(format!("history: {e}")),
+            }
+        });
+    }
+
+    fn resolve_watch(&self, names: Vec<String>) {
+        let c = self.creds.clone();
+        spawn(&self.tx, async move {
+            let mut out: Vec<(String, u32)> = vec![];
+            for n in names {
+                if let Ok((v, _)) = daemon::run_json(&c, args(&["symbol", &n]), false).await {
+                    let v = v.into_iter().next().unwrap_or_default();
+                    if let Some(name) = v.pointer("/symbol/name").and_then(Value::as_str) {
+                        if !out.iter().any(|(x, _)| x == name) {
+                            out.push((name.to_string(), v.pointer("/symbol/digits").and_then(Value::as_u64).unwrap_or(2) as u32));
+                        }
+                    }
+                }
+            }
+            Msg::Watch(out)
+        });
+    }
+
+    async fn restart_stream(&mut self) {
+        if let Some(h) = self.stream.take() {
+            h.abort();
+        }
+        let mut argv = vec!["ticks".to_string()];
+        argv.extend(self.watch.iter().map(|w| w.name.clone()));
+        let (tx2, mut rx2) = unbounded_channel::<Value>();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            while let Some(v) = rx2.recv().await {
+                if tx.send(Msg::Tick(v)).is_err() {
+                    break;
+                }
+            }
+        });
+        match daemon::open_stream(&self.creds, argv, tx2).await {
+            Ok(h) => self.stream = Some(h),
+            Err(e) => self.info(format!("tick stream: {e}"), true),
+        }
+    }
+
+    fn switch_symbol(&mut self, name: String) {
+        self.symbol = name.clone();
+        self.load_symbol(&name);
+        self.load_bars();
+    }
+
+    // ------------------------------------------------------------- trading
+
+    fn trade(&mut self, argv: Vec<String>, desc: String, always_confirm: bool) {
+        let demo = self.is_demo();
+        if !demo && !self.live {
+            self.info("REAL account: trading is off. Restart with `mt5 tui --live` to allow it", true);
+            return;
+        }
+        if !demo || always_confirm {
+            self.confirm = Some((desc, argv));
+        } else {
+            self.exec_trade(argv, desc);
+        }
+    }
+
+    fn exec_trade(&mut self, argv: Vec<String>, desc: String) {
+        self.info(format!("{desc} …"), false);
+        let (c, live) = (self.creds.clone(), self.live);
+        spawn(&self.tx, async move {
+            match daemon::run_json(&c, argv, live).await {
+                Ok((v, code)) => {
+                    let v = v.into_iter().next().unwrap_or_default();
+                    let text = match v.as_array() {
+                        Some(list) => {
+                            let ok = list.iter().filter(|x| x.pointer("/result/ok").and_then(Value::as_bool).unwrap_or(false)).count();
+                            format!("{desc}: {ok} done, {} failed", list.len() - ok)
+                        }
+                        None => {
+                            let name = v.get("retcode_name").and_then(Value::as_str).unwrap_or("?");
+                            let px = v.get("price").and_then(Value::as_f64).unwrap_or(0.0);
+                            let cm = v.get("comment").and_then(Value::as_str).unwrap_or("");
+                            if px > 0.0 { format!("{desc}: {name} @ {px} {cm}") } else { format!("{desc}: {name} {cm}") }
+                        }
+                    };
+                    Msg::Done(text, code == 0)
+                }
+                Err(e) => Msg::Done(format!("{desc}: {e}"), false),
+            }
+        });
+    }
+
+    fn view(&self) -> View {
+        View {
+            symbol: Some(self.symbol.clone()),
+            tf: Some(TFS[self.tf].to_string()),
+            zoom: Some(self.zoom),
+            vscale: Some(self.vscale),
+            overlay: OVERLAYS.iter().position(|o| *o == self.overlay),
+            osc: OSCS.iter().position(|o| *o == self.osc),
+            lots: Some(self.lots),
+            tab: Some(self.tab),
+            crosshair: Some(self.cross_on),
+            watch: self.watch.iter().map(|w| w.name.clone()).collect(),
+        }
+    }
+
+    fn save_view(&mut self) {
+        let v = self.view();
+        if v == self.saved || std::env::var_os("MT5_TUI_SNAPSHOT").is_some() {
+            return;
+        }
+        let p = view_path(&self.account_name);
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&v) {
+            let tmp = p.with_extension("tmp");
+            if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
+                self.saved = v;
+            }
+        }
+    }
+
+    fn lots_str(&self) -> String {
+        self.fmt_lots(self.lots)
+    }
+
+    fn fmt_lots(&self, lots: f64) -> String {
+        let s = format!("{:.1$}", lots, lot_decimals(self.lot_step).max(2));
+        let t = s.trim_end_matches('0');
+        let dot = t.find('.').map_or(0, |i| t.len() - i - 1);
+        if dot >= 2 { t.to_string() } else { format!("{:.2}", lots) }
+    }
+
+    // ------------------------------------------------------------- messages
+
+    async fn apply(&mut self, m: Msg) {
+        match m {
+            Msg::Spec { name, digits, min, step } => {
+                if name.eq_ignore_ascii_case(&self.symbol) || name.to_ascii_uppercase().starts_with(&self.symbol.to_ascii_uppercase()) {
+                    let changed = name != self.symbol;
+                    self.symbol = name.clone();
+                    self.digits = digits;
+                    self.lot_min = min.max(0.0001);
+                    self.lot_step = step.max(0.0001);
+                    if self.lots < self.lot_min {
+                        self.lots = self.lot_min;
+                    }
+                    if !self.watch.iter().any(|w| w.name == name) {
+                        self.watch.insert(0, WatchItem { name, digits, bid: 0.0, ask: 0.0, up: None });
+                        self.restart_stream().await;
+                    }
+                    if changed {
+                        self.load_bars();
+                    }
+                }
+            }
+            Msg::Watch(list) => {
+                for (name, digits) in list {
+                    if !self.watch.iter().any(|w| w.name == name) {
+                        self.watch.push(WatchItem { name, digits, bid: 0.0, ask: 0.0, up: None });
+                    }
+                }
+                self.restart_stream().await;
+            }
+            Msg::Bars { sym, tf, bars, older } => {
+                if sym != self.symbol || tf != self.tf {
+                    return;
+                }
+                if older {
+                    self.loading_older = false;
+                    let first = self.bars.first().map_or(i64::MAX, |b| b.t);
+                    let mut add: Vec<Bar> = bars.into_iter().filter(|b| b.t < first).collect();
+                    if add.is_empty() {
+                        self.no_more = true;
+                    }
+                    add.extend(self.bars.drain(..));
+                    self.bars = add;
+                } else if self.bars.is_empty() {
+                    self.bars = bars;
+                } else {
+                    for b in bars {
+                        match self.bars.iter().rposition(|x| x.t == b.t) {
+                            Some(i) => self.bars[i] = b,
+                            None if b.t > self.bars.last().map_or(0, |x| x.t) => self.bars.push(b),
+                            None => {}
+                        }
+                    }
+                }
+            }
+            Msg::Summary(v) => self.summary = Some(v),
+            Msg::History(h) => self.history = h,
+            Msg::Tick(v) => {
+                if v.get("event").and_then(Value::as_str) != Some("tick") {
+                    return;
+                }
+                let sym = v.get("symbol").and_then(Value::as_str).unwrap_or("");
+                let bid = v.get("bid").and_then(Value::as_f64).unwrap_or(0.0);
+                let ask = v.get("ask").and_then(Value::as_f64).unwrap_or(0.0);
+                if let Some(w) = self.watch.iter_mut().find(|w| w.name == sym) {
+                    if w.bid > 0.0 && bid != w.bid {
+                        w.up = Some(bid > w.bid);
+                    }
+                    w.bid = bid;
+                    w.ask = ask;
+                }
+                if sym == self.symbol && bid > 0.0 {
+                    let t = v.get("time_ms").and_then(Value::as_i64).unwrap_or(0) / 1000;
+                    let secs = TF_SECS[self.tf];
+                    if let Some(last) = self.bars.last_mut() {
+                        let bucket = if secs > 0 { t - t.rem_euclid(secs) } else { last.t };
+                        if bucket == last.t || secs == 0 {
+                            last.h = last.h.max(bid);
+                            last.l = last.l.min(bid);
+                            last.c = bid;
+                        } else if bucket > last.t {
+                            self.bars.push(Bar { t: bucket, o: bid, h: bid, l: bid, c: bid });
+                        }
+                    }
+                }
+            }
+            Msg::Done(text, ok) => {
+                self.info(text, !ok);
+                self.refresh_summary();
+            }
+            Msg::Err(e) => self.info(e, true),
+            Msg::Accounts(list) => {
+                let cur = list.iter().position(|(a, _)| a.name == self.account_name).unwrap_or(0);
+                self.accts_state.select(Some(cur));
+                self.accts = Some(list);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- keys
+
+    fn mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) {
+        if self.ticket.is_some() || self.confirm.is_some() || self.accts.is_some() || self.edit.is_some() {
+            return;
+        }
+        let (inside, pt) = {
+            let g = self.geom.borrow();
+            let inside = g.as_ref().is_some_and(|g| g.contains(x, y));
+            (inside, g.as_ref().filter(|_| inside).and_then(|g| g.point_at(x, y)))
+        };
+        match kind {
+            MouseEventKind::ScrollUp if inside => self.zoom = self.zoom.saturating_sub(1),
+            MouseEventKind::ScrollDown if inside => self.zoom = (self.zoom + 1).min(ZOOMS.len() - 1),
+            _ if !self.cross_on => {}
+            MouseEventKind::Moved | MouseEventKind::Drag(_) => self.cross = inside.then_some((x, y)),
+            MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                self.cross = inside.then_some((x, y));
+                if self.ruler_b.is_some() || !inside {
+                    // a finished ruler, or a click outside the chart: clear
+                    self.ruler_a = None;
+                    self.ruler_b = None;
+                } else if self.ruler_a.is_some() {
+                    self.ruler_b = pt;
+                } else {
+                    self.ruler_a = pt;
+                    self.drag_from = Some((x, y));
+                }
+            }
+            MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
+                // end of a drag: fix the ruler where the button was released
+                if let (Some(_), None, Some((fx, fy))) = (self.ruler_a, self.ruler_b, self.drag_from) {
+                    if inside && (fx.abs_diff(x) >= 2 || fy.abs_diff(y) >= 1) {
+                        self.ruler_b = pt;
+                    }
+                }
+                self.drag_from = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn open_edit(&mut self) {
+        if self.tab != 0 {
+            // another tab's row is selected: show the positions and take the first one
+            self.tab = 0;
+            self.bottom_state.select(Some(0));
+        }
+        let sel = self.bottom_state.selected().unwrap_or(0);
+        let Some(p) = self.positions().get(sel).cloned() else {
+            self.info("no open position", true);
+            return;
+        };
+        if !self.is_demo() && !self.live {
+            self.info("REAL account: trading is off. Restart with `mt5 --live` to allow it", true);
+            return;
+        }
+        let d = p["digits"].as_u64().unwrap_or(self.digits as u64) as u32;
+        let f = |v: &Value| v.as_f64().filter(|x| *x > 0.0).map(|x| fmt_px(x, d)).unwrap_or_default();
+        self.edit = Some(Edit {
+            ticket: p["ticket"].as_i64().unwrap_or(0),
+            symbol: p["symbol"].as_str().unwrap_or("").into(),
+            side: p["side"].as_str().unwrap_or("").into(),
+            open: p["price_open"].as_f64().unwrap_or(0.0),
+            field: 0,
+            sl: f(&p["sl"]),
+            tp: f(&p["tp"]),
+            touched: [false; 2],
+        });
+    }
+
+    fn edit_key(&mut self, code: KeyCode) {
+        let Some(mut e) = self.edit.take() else { return };
+        let digits = self.digits;
+        match code {
+            KeyCode::Esc => {
+                self.info("cancelled", false);
+                return;
+            }
+            KeyCode::Tab | KeyCode::Up | KeyCode::Down | KeyCode::BackTab => e.field ^= 1,
+            KeyCode::Backspace => {
+                e.touched[e.field] = true;
+                if e.field == 0 { e.sl.pop() } else { e.tp.pop() };
+            }
+            KeyCode::Delete => {
+                if e.field == 0 { e.sl.clear() } else { e.tp.clear() };
+            }
+            KeyCode::Char('p') => {
+                // the point locked with the crosshair
+                if let Some((_, px)) = self.ruler_b.or(self.ruler_a) {
+                    let v = fmt_px(px, digits);
+                    if e.field == 0 { e.sl = v } else { e.tp = v };
+                }
+            }
+            KeyCode::Char(c) if c.is_ascii_digit() || c == '.' => {
+                let first = !std::mem::replace(&mut e.touched[e.field], true);
+                let f = if e.field == 0 { &mut e.sl } else { &mut e.tp };
+                if first {
+                    f.clear();
+                }
+                if f.len() < 14 && !(c == '.' && f.contains('.')) {
+                    f.push(c);
+                }
+            }
+            KeyCode::Enter => {
+                let parse = |t: &str| if t.is_empty() { Some(0.0) } else { t.parse::<f64>().ok() };
+                match (parse(&e.sl), parse(&e.tp)) {
+                    (Some(sl), Some(tp)) => {
+                        let (t, sl_s, tp_s) = (e.ticket.to_string(), sl.to_string(), tp.to_string());
+                        let desc = format!("MODIFY #{} SL {} TP {}", e.ticket, if sl > 0.0 { e.sl.as_str() } else { "none" }, if tp > 0.0 { e.tp.as_str() } else { "none" });
+                        self.exec_trade(args(&["modify", &t, "--sl", &sl_s, "--tp", &tp_s]), desc);
+                        return;
+                    }
+                    _ => self.info("not a price", true),
+                }
+            }
+            _ => {}
+        }
+        self.edit = Some(e);
+    }
+
+    fn clear_ruler(&mut self) -> bool {
+        let had = self.ruler_a.is_some();
+        self.ruler_a = None;
+        self.ruler_b = None;
+        self.drag_from = None;
+        had
+    }
+
+    fn key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        if self.edit.is_some() {
+            self.edit_key(code);
+            return;
+        }
+        if code == KeyCode::Esc && self.ticket.is_none() && self.confirm.is_none() && self.accts.is_none() && self.clear_ruler() {
+            return;
+        }
+        if let Some((side, mut text)) = self.ticket.take() {
+            let step = |t: &str, d: f64, me: &Self| {
+                let v = t.parse::<f64>().unwrap_or(me.lots);
+                let n = ((v + d * me.lot_step) / me.lot_step).round().max(1.0) * me.lot_step;
+                me.fmt_lots(n.max(me.lot_min))
+            };
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.info("cancelled", false);
+                    return;
+                }
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    match text.parse::<f64>() {
+                        Ok(v) if v >= self.lot_min - 1e-9 => {
+                            let v = (v / self.lot_step).round() * self.lot_step;
+                            self.lots = v;
+                            let l = self.lots_str();
+                            let sym = self.symbol.clone();
+                            self.exec_trade(args(&[&side.to_lowercase(), &sym, &l]), format!("{side} {l} {sym}"));
+                        }
+                        _ => {
+                            self.info(format!("lots must be at least {}", self.fmt_lots(self.lot_min)), true);
+                            self.ticket = Some((side, text));
+                        }
+                    }
+                    return;
+                }
+                KeyCode::Up | KeyCode::Char(']') | KeyCode::Char('+') => text = step(&text, 1.0, self),
+                KeyCode::Down | KeyCode::Char('[') | KeyCode::Char('-') => text = step(&text, -1.0, self),
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Char(c) if c.is_ascii_digit() || (c == '.' && !text.contains('.')) => {
+                    if text.len() < 8 {
+                        text.push(c);
+                    }
+                }
+                _ => {}
+            }
+            self.ticket = Some((side, text));
+            return;
+        }
+        if let Some((desc, argv)) = self.confirm.take() {
+            match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.exec_trade(argv, desc),
+                _ => self.info("cancelled", false),
+            }
+            return;
+        }
+        if mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        if let Some(list) = &self.accts {
+            let n = list.len() + 1; // last row: add account
+            let i = self.accts_state.selected().unwrap_or(0);
+            match code {
+                KeyCode::Up => self.accts_state.select(Some(i.saturating_sub(1))),
+                KeyCode::Down => self.accts_state.select(Some((i + 1).min(n - 1))),
+                KeyCode::Char('n') => {
+                    self.exit = Exit::Add;
+                    self.quit = true;
+                }
+                KeyCode::Enter => {
+                    if i == list.len() {
+                        self.exit = Exit::Add;
+                        self.quit = true;
+                    } else if list[i].0.name != self.account_name {
+                        self.exit = Exit::Switch(list[i].0.name.clone());
+                        self.quit = true;
+                    } else {
+                        self.accts = None;
+                    }
+                }
+                KeyCode::Esc | KeyCode::Char('a') | KeyCode::Char('q') => self.accts = None,
+                _ => {}
+            }
+            return;
+        }
+        match code {
+            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Tab => {
+                self.focus = match self.focus {
+                    Focus::Chart => Focus::Watch,
+                    Focus::Watch => Focus::Bottom,
+                    Focus::Bottom => Focus::Chart,
+                }
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                let i = c as usize - '1' as usize;
+                if i != self.tf {
+                    self.tf = i;
+                    self.load_bars();
+                }
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') => self.zoom = self.zoom.saturating_sub(1),
+            KeyCode::Char('-') => self.zoom = (self.zoom + 1).min(ZOOMS.len() - 1),
+            // Shift+← more bars (zoom out), Shift+→ fewer, bigger bars
+            KeyCode::Left if mods.contains(KeyModifiers::SHIFT) => self.zoom = (self.zoom + 1).min(ZOOMS.len() - 1),
+            KeyCode::Right if mods.contains(KeyModifiers::SHIFT) => self.zoom = self.zoom.saturating_sub(1),
+            KeyCode::Char('i') => {
+                self.overlay = match self.overlay {
+                    Overlay::None => Overlay::Sma,
+                    Overlay::Sma => Overlay::Ema,
+                    Overlay::Ema => Overlay::Bands,
+                    Overlay::Bands => Overlay::None,
+                }
+            }
+            KeyCode::Char('o') => {
+                self.osc = match self.osc {
+                    Osc::None => Osc::Rsi,
+                    Osc::Rsi => Osc::Macd,
+                    Osc::Macd => Osc::Atr,
+                    Osc::Atr => Osc::None,
+                }
+            }
+            KeyCode::Char('h') => {
+                self.tab = (self.tab + 1) % 3;
+                self.bottom_state.select(Some(0));
+                if self.tab == 2 {
+                    self.refresh_history();
+                }
+            }
+            KeyCode::Char('a') => {
+                spawn(&self.tx, async move {
+                    let mut list = vec![];
+                    for a in accounts::list() {
+                        let on = daemon::running(&Creds { server: a.server.clone(), login: a.login, password: None }).await;
+                        list.push((a, on));
+                    }
+                    Msg::Accounts(list)
+                });
+            }
+            KeyCode::Char('r') => {
+                self.refresh_summary();
+                self.refresh_history();
+                self.load_bars();
+            }
+            KeyCode::Char('[') => self.lots = ((self.lots - self.lot_step) / self.lot_step).round().max(1.0) * self.lot_step,
+            KeyCode::Char(']') => self.lots = ((self.lots + self.lot_step) / self.lot_step).round() * self.lot_step,
+            KeyCode::Char('b') | KeyCode::Char('s') => {
+                if !self.is_demo() && !self.live {
+                    self.info("REAL account: trading is off. Restart with `mt5 --live` to allow it", true);
+                } else {
+                    self.ticket = Some((if code == KeyCode::Char('b') { "BUY" } else { "SELL" }, self.lots_str()));
+                }
+            }
+            KeyCode::Char('c') => {
+                let sel = self.bottom_state.selected().unwrap_or(0);
+                match self.tab {
+                    0 => {
+                        if let Some(p) = self.positions().get(sel) {
+                            let t = p.get("ticket").and_then(Value::as_i64).unwrap_or(0);
+                            self.trade(args(&["close", &t.to_string()]), format!("CLOSE #{t}"), false);
+                        }
+                    }
+                    1 => {
+                        if let Some(o) = self.orders().get(sel) {
+                            let t = o.get("ticket").and_then(Value::as_i64).unwrap_or(0);
+                            self.trade(args(&["cancel", &t.to_string()]), format!("CANCEL order #{t}"), false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            KeyCode::Char('C') => self.trade(args(&["close", "--all"]), "CLOSE ALL positions".into(), true),
+            KeyCode::Char('P') => self.trade(args(&["close", "--profit"]), "CLOSE all winning positions".into(), true),
+            KeyCode::Char('L') => self.trade(args(&["close", "--loss"]), "CLOSE all losing positions".into(), true),
+            KeyCode::Left if self.focus == Focus::Chart => {
+                self.scroll = (self.scroll + 5 * ZOOMS[self.zoom].1).min(self.bars.len().saturating_sub(10));
+            }
+            KeyCode::Right if self.focus == Focus::Chart => self.scroll = self.scroll.saturating_sub(5 * ZOOMS[self.zoom].1),
+            KeyCode::Up if self.focus == Focus::Chart => self.vscale = (self.vscale * 1.25).min(10.0),
+            KeyCode::Down if self.focus == Focus::Chart => self.vscale = (self.vscale / 1.25).max(0.2),
+            KeyCode::Char('e') => self.open_edit(),
+            KeyCode::Enter if self.focus == Focus::Bottom && self.tab == 0 => self.open_edit(),
+            KeyCode::Char('x') => {
+                self.cross_on = !self.cross_on;
+                self.cross = None;
+                self.clear_ruler();
+                self.info(if self.cross_on { "crosshair on: hover the chart; click to lock a point, click again (or drag) to measure" } else { "crosshair off" }, false);
+            }
+            KeyCode::Home => {
+                self.zoom = ZOOM_DEFAULT;
+                self.vscale = 1.0;
+                self.scroll = 0;
+            }
+            KeyCode::PageUp => self.scroll = (self.scroll + 50).min(self.bars.len().saturating_sub(10)),
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(50),
+            KeyCode::End => {
+                self.scroll = 0;
+                self.vscale = 1.0;
+            }
+            KeyCode::Up | KeyCode::Down => {
+                let down = code == KeyCode::Down;
+                let (state, len) = match self.focus {
+                    Focus::Watch => (&mut self.watch_state, self.watch.len()),
+                    _ => {
+                        let len = match self.tab {
+                            0 => self.positions().len(),
+                            1 => self.orders().len(),
+                            _ => self.history.len(),
+                        };
+                        (&mut self.bottom_state, len)
+                    }
+                };
+                if len > 0 {
+                    let i = state.selected().unwrap_or(0);
+                    state.select(Some(if down { (i + 1).min(len - 1) } else { i.saturating_sub(1) }));
+                }
+            }
+            KeyCode::Enter if self.focus == Focus::Watch => {
+                if let Some(w) = self.watch_state.selected().and_then(|i| self.watch.get(i)) {
+                    let n = w.name.clone();
+                    if n != self.symbol {
+                        self.switch_symbol(n);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<String>, tf: Option<String>, watch: Vec<String>) -> Result<Exit> {
+    let saved = load_view(&account_name);
+    let symbol = symbol.or_else(|| saved.symbol.clone());
+    let tf = tf.or_else(|| saved.tf.clone()).unwrap_or_else(|| "H1".into());
+    let tf = tf.as_str();
+    let watch = if watch.is_empty() { saved.watch.clone() } else { watch };
+    daemon::ensure(&creds).await?; // log in (or fail) before taking over the screen
+    let tf = TFS.iter().position(|t| t.eq_ignore_ascii_case(tf)).unwrap_or(4);
+    let (tx, mut rx) = unbounded_channel::<Msg>();
+    // gold by default; brokers name it differently (XAUUSDm on Exness, GOLD# on XM)
+    let first = match symbol {
+        Some(s) => s,
+        None => {
+            let mut pick = "EURUSD".to_string();
+            for cand in ["XAUUSD", "GOLD", "EURUSD"] {
+                if let Ok((v, _)) = daemon::run_json(&creds, args(&["symbol", cand]), false).await {
+                    if let Some(n) = v.first().and_then(|v| v.pointer("/symbol/name")).and_then(Value::as_str) {
+                        pick = n.to_string();
+                        break;
+                    }
+                }
+            }
+            pick
+        }
+    };
+    let mut app = App {
+        creds,
+        live,
+        account_name,
+        tx,
+        symbol: first.clone(),
+        digits: 2,
+        lot_min: 0.01,
+        lot_step: 0.01,
+        lots: 0.01,
+        tf,
+        bars: vec![],
+        loading_older: false,
+        no_more: false,
+        scroll: 0,
+        zoom: ZOOM_DEFAULT,
+        vscale: 1.0,
+        view: std::cell::Cell::new(0),
+        cross_on: false,
+        cross: None,
+        ruler_a: None,
+        ruler_b: None,
+        drag_from: None,
+        geom: Default::default(),
+        overlay: Overlay::Sma,
+        osc: Osc::None,
+        watch: vec![],
+        watch_state: TableState::default().with_selected(Some(0)),
+        stream: None,
+        summary: None,
+        history: vec![],
+        tab: 0,
+        bottom_state: TableState::default().with_selected(Some(0)),
+        focus: Focus::Chart,
+        status: None,
+        confirm: None,
+        ticket: None,
+        edit: None,
+        accts: None,
+        accts_state: TableState::default().with_selected(Some(0)),
+        saved: View::default(),
+        exit: Exit::Quit,
+        quit: false,
+    };
+    app.zoom = saved.zoom.unwrap_or(ZOOM_DEFAULT).min(ZOOMS.len() - 1);
+    app.vscale = saved.vscale.filter(|v| (0.2..=10.0).contains(v)).unwrap_or(1.0);
+    if let Some(o) = saved.overlay.and_then(|i| OVERLAYS.get(i)) {
+        app.overlay = *o;
+    }
+    if let Some(o) = saved.osc.and_then(|i| OSCS.get(i)) {
+        app.osc = *o;
+    }
+    if let Some(l) = saved.lots.filter(|l| *l > 0.0) {
+        app.lots = l;
+    }
+    app.tab = saved.tab.unwrap_or(0).min(2);
+    app.cross_on = saved.crosshair.unwrap_or(false);
+    app.saved = saved;
+    app.load_symbol(&first);
+    app.load_bars();
+    app.refresh_summary();
+    app.refresh_history();
+    let mut names: Vec<String> = watch;
+    if names.is_empty() {
+        names = DEFAULT_WATCH.iter().map(|s| s.to_string()).collect();
+    }
+    app.resolve_watch(names);
+
+    if let Ok(spec) = std::env::var("MT5_TUI_SNAPSHOT") {
+        return snapshot(app, rx, &spec).await.map(|_| Exit::Quit);
+    }
+    let mut term = ratatui::init();
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
+    let mut events = EventStream::new();
+    let mut every_sec = tokio::time::interval(Duration::from_secs(1));
+    let mut n: u64 = 0;
+    let res: Result<()> = async {
+        while !app.quit {
+            term.draw(|f| ui(f, &mut app))?;
+            tokio::select! {
+                ev = events.next() => match ev {
+                    Some(Ok(TermEvent::Key(k))) if k.kind == KeyEventKind::Press => app.key(k.code, k.modifiers),
+                    Some(Ok(TermEvent::Mouse(m))) => app.mouse(m.kind, m.column, m.row),
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => return Err(e.into()),
+                    None => break,
+                },
+                Some(m) = rx.recv() => app.apply(m).await,
+                _ = every_sec.tick() => {
+                    n += 1;
+                    app.refresh_summary();
+                    if n % 30 == 0 { app.refresh_last_bars(); }
+                    if n % 60 == 0 && app.tab == 2 { app.refresh_history(); }
+                    if n % 10 == 0 { app.save_view(); }
+                }
+            }
+            // reached the oldest loaded bar: fetch more history
+            if app.scroll + app.view.get() + 300 >= app.bars.len() && !app.bars.is_empty() {
+                app.load_older();
+            }
+        }
+        Ok(())
+    }
+    .await;
+    app.save_view();
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
+    ratatui::restore();
+    if let Some(h) = app.stream.take() {
+        h.abort();
+    }
+    res.map(|_| app.exit)
+}
+
+/// Debug/test aid: `MT5_TUI_SNAPSHOT="160x45:5:o~"` waits 5 s for data, presses the keys
+/// (`<` `>` arrows, `~` Tab), renders off-screen and prints the screen as plain text.
+/// `MT5_TUI_MASK=1`: show the screen as a demo account (for README screenshots): no real
+/// account name, server, login or balance.
+fn mask(app: &mut App) {
+    if std::env::var_os("MT5_TUI_MASK").is_none() {
+        return;
+    }
+    app.account_name = "demo".into();
+    if let Some(s) = app.summary.as_mut() {
+        let fl = s["floating_profit"].as_f64().unwrap_or(0.0);
+        s["account"]["is_demo"] = Value::Bool(true);
+        s["account"]["server"] = Value::String("Exness-MT5Trial8".into());
+        s["account"]["balance"] = serde_json::json!(10000.0);
+        s["equity"] = serde_json::json!(10000.0 + fl);
+    }
+    if let Some(list) = app.accts.as_mut() {
+        let fake = [("demo", "Exness-MT5Trial8", 51234567u64, true), ("xm-demo", "XMGlobal-MT5 2", 30112233, false), ("swing", "ICMarketsSC-Demo", 88990011, true)];
+        *list = fake
+            .iter()
+            .map(|(n, srv, l, on)| (accounts::Entry { name: n.to_string(), server: srv.to_string(), login: *l, current: *n == "demo" }, *on))
+            .collect();
+    }
+    app.history.clear();
+}
+
+/// The buffer as HTML spans (`MT5_TUI_SNAPSHOT_HTML=1`), for rendering screenshots.
+fn buffer_html(buf: &ratatui::buffer::Buffer, w: u16, h: u16) -> String {
+    let css = |c: Color, fg: bool| -> Option<String> {
+        Some(match c {
+            Color::Reset => return None,
+            Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+            Color::Black => "#1b1b1b".into(),
+            Color::Red => "#ef5350".into(),
+            Color::Green => "#26a69a".into(),
+            Color::Yellow => "#d7ba1d".into(),
+            Color::Blue => "#2b50d6".into(),
+            Color::Magenta => "#c94fd1".into(),
+            Color::Cyan => "#22b8c8".into(),
+            Color::Gray => "#c8c8c8".into(),
+            Color::DarkGray => "#6b6b6b".into(),
+            Color::White => if fg { "#ffffff".into() } else { "#f2f2f2".into() },
+            _ => "#cccccc".into(),
+        })
+    };
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let mut out = String::new();
+    for y in 0..h {
+        let mut run = String::new();
+        let mut cur: Option<(Color, Color, bool)> = None;
+        let flush = |out: &mut String, run: &mut String, st: Option<(Color, Color, bool)>| {
+            if run.is_empty() {
+                return;
+            }
+            let (fg, bg, bold) = st.unwrap();
+            let mut style = String::new();
+            if let Some(c) = css(fg, true) {
+                style += &format!("color:{c};");
+            }
+            if let Some(c) = css(bg, false) {
+                style += &format!("background:{c};");
+            }
+            if bold {
+                style += "font-weight:700;";
+            }
+            *out += &format!("<span style=\"{style}\">{}</span>", esc(run));
+            run.clear();
+        };
+        for x in 0..w {
+            let c = &buf[(x, y)];
+            // block and wick glyphs as CSS boxes: fonts leave gaps between rows
+            let block = match c.symbol() {
+                "█" => Some("full"),
+                "▀" => Some("top"),
+                "▄" => Some("bot"),
+                "▌" => Some("left"),
+                "▘" => Some("tl"),
+                "▖" => Some("bl"),
+                "│" => Some("v"),
+                "╵" => Some("vt"),
+                "╷" => Some("vb"),
+                "▏" => Some("vl"),
+                _ => None,
+            };
+            if let Some(k) = block {
+                flush(&mut out, &mut run, cur);
+                cur = None;
+                let mut style = String::new();
+                if let Some(col) = css(c.fg, true) {
+                    style += &format!("color:{col};");
+                }
+                if let Some(col) = css(c.bg, false) {
+                    style += &format!("background-color:{col};");
+                }
+                out += &format!("<i class=\"k k-{k}\" style=\"{style}\"></i>");
+                continue;
+            }
+            let st = (c.fg, c.bg, c.modifier.contains(Modifier::BOLD));
+            if cur != Some(st) {
+                flush(&mut out, &mut run, cur);
+                cur = Some(st);
+            }
+            run += c.symbol();
+        }
+        flush(&mut out, &mut run, cur);
+        out.push('\n');
+    }
+    out
+}
+
+async fn snapshot(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<Msg>, spec: &str) -> Result<i32> {
+    let parts: Vec<&str> = spec.splitn(3, ':').collect();
+    let (w, h) = parts.first().and_then(|s| s.split_once('x')).and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).unwrap_or((160u16, 45u16));
+    let secs: f64 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(5.0);
+    let pump = |secs: f64| tokio::time::Instant::now() + Duration::from_secs_f64(secs);
+    let until = pump(secs);
+    loop {
+        tokio::select! {
+            Some(m) = rx.recv() => app.apply(m).await,
+            _ = tokio::time::sleep_until(until) => break,
+        }
+    }
+    if std::env::var_os("MT5_TUI_MASK").is_some() {
+        app.cross_on = false;
+        app.tab = 0;
+    }
+    mask(&mut app);
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h))?;
+    let keys: Vec<char> = parts.get(2).copied().unwrap_or("").chars().collect();
+    let mut i = 0;
+    while i < keys.len() {
+        let k = keys[i];
+        i += 1;
+        term.draw(|f| ui(f, &mut app))?; // the mouse and crosshair need the last frame's geometry
+        // mouse: `%x,y;` move, `@x,y;` click
+        if k == '%' || k == '@' {
+            let end = keys[i..].iter().position(|c| *c == ';').map_or(keys.len(), |p| i + p);
+            let txt: String = keys[i..end].iter().collect();
+            i = end + 1;
+            if let Some((x, y)) = txt.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))) {
+                if k == '%' {
+                    app.mouse(MouseEventKind::Moved, x, y);
+                } else {
+                    app.mouse(MouseEventKind::Down(crossterm::event::MouseButton::Left), x, y);
+                    app.mouse(MouseEventKind::Up(crossterm::event::MouseButton::Left), x, y);
+                }
+            }
+            continue;
+        }
+        let code = match k {
+            '<' => KeyCode::Left,
+            '>' => KeyCode::Right,
+            '~' => KeyCode::Tab,
+            '^' => KeyCode::Up,
+            '_' => KeyCode::Down,
+            '(' => KeyCode::Esc,
+            '{' => KeyCode::Left, // with Shift
+            '}' => KeyCode::Right,
+            c => KeyCode::Char(c),
+        };
+        app.key(code, if matches!(k, '{' | '}') { KeyModifiers::SHIFT } else { KeyModifiers::NONE });
+    }
+    let until = pump(2.0);
+    loop {
+        tokio::select! {
+            Some(m) = rx.recv() => app.apply(m).await,
+            _ = tokio::time::sleep_until(until) => break,
+        }
+    }
+    mask(&mut app);
+    term.draw(|f| ui(f, &mut app))?;
+    let buf = term.backend().buffer().clone();
+    if std::env::var_os("MT5_TUI_SNAPSHOT_HTML").is_some() {
+        print!("{}", buffer_html(&buf, w, h));
+        return Ok(0);
+    }
+    for y in 0..h {
+        let line: String = (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect();
+        println!("{}", line.trim_end());
+    }
+    if let Some(h) = app.stream.take() {
+        h.abort();
+    }
+    Ok(0)
+}
+
+// ------------------------------------------------------------------ drawing
+
+fn ui(f: &mut Frame, app: &mut App) {
+    let a = f.area();
+    let osc_need = if app.osc == Osc::None { 0 } else { 9 };
+    if a.width < 90 || a.height < 24 + osc_need {
+        let msg = format!("Terminal too small ({}x{}). Need at least 90x{} — enlarge the window. q to quit", a.width, a.height, 24 + osc_need);
+        f.render_widget(Paragraph::new(msg).style(Style::default().fg(Color::Yellow)), a);
+        return;
+    }
+    let osc_h = if app.osc == Osc::None { 0 } else { 9 };
+    let [header, body, bottom, footer] = Layout::vertical([Constraint::Length(1), Constraint::Min(8), Constraint::Length(9), Constraint::Length(1)]).areas(f.area());
+    let [left, right] = Layout::horizontal([Constraint::Length(30), Constraint::Min(20)]).areas(body);
+    let [chart, osc] = Layout::vertical([Constraint::Min(6), Constraint::Length(osc_h)]).areas(right);
+
+    draw_header(f, header, app);
+    draw_watch(f, left, app);
+    let (plot_w, per, vis) = draw_chart(f, chart, app);
+    if app.osc != Osc::None {
+        draw_osc(f, osc, app, plot_w, per, vis);
+    }
+    draw_bottom(f, bottom, app);
+    draw_footer(f, footer, app);
+    if app.accts.is_some() {
+        draw_accounts(f, app);
+    }
+    if let Some(e) = &app.edit {
+        let area = f.area();
+        let w = 62u16.min(area.width.saturating_sub(4));
+        let r = Rect { x: area.x + (area.width.saturating_sub(w)) / 2, y: area.y + area.height / 2 - 5, width: w, height: 10 };
+        let buy = e.side == "BUY";
+        let now = app.positions().iter().find(|p| p["ticket"].as_i64() == Some(e.ticket)).and_then(|p| p["price_current"].as_f64()).unwrap_or(0.0);
+        let pos = app.positions().into_iter().find(|p| p["ticket"].as_i64() == Some(e.ticket));
+        let field = |label: &str, i: usize, v: &str, hint: &str| {
+            let on = e.field == i;
+            // what closing at this level would make or lose
+            let est = v.parse::<f64>().ok().and_then(|px| pos.as_ref().and_then(|p| app.pnl_at(p, px)));
+            let est = match est {
+                Some(x) => Span::styled(format!("  ≈ {:<10}", app.money(x)), Style::default().fg(if x >= 0.0 { UP } else { DOWN }).add_modifier(Modifier::BOLD)),
+                None => Span::raw(format!("  {:<12}", "")),
+            };
+            Line::from(vec![
+                Span::styled(format!("{}{label:<4}", if on { "▶ " } else { "  " }), Style::default().add_modifier(if on { Modifier::BOLD } else { Modifier::empty() })),
+                Span::styled(format!(" {:<12}", if v.is_empty() { "none" } else { v }), Style::default().bg(if on { Color::Rgb(40, 44, 52) } else { Color::Reset }).fg(if v.is_empty() { DIM } else { Color::Reset })),
+                Span::styled(if on { "▏" } else { " " }, Style::default().fg(Color::Cyan)),
+                est,
+                Span::styled(hint.to_string(), Style::default().fg(DIM)),
+            ])
+        };
+        // which side of the price each level belongs on
+        let (sl_hint, tp_hint) = if buy { ("below price", "above price") } else { ("above price", "below price") };
+        let mut keys = vec![
+            Span::styled(" Enter ", Style::default().bg(UP).fg(Color::Black)),
+            Span::raw(" save  "),
+            Span::styled(" Tab ", Style::default().bg(DIM)),
+            Span::raw(" SL/TP  "),
+            Span::styled(" Del ", Style::default().bg(DIM)),
+            Span::raw(" none  "),
+        ];
+        if let Some((_, px)) = app.ruler_b.or(app.ruler_a) {
+            keys.push(Span::styled(" p ", Style::default().bg(DIM)));
+            keys.push(Span::raw(format!(" {}", fmt_px(px, app.digits))));
+        }
+        let p = Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled(format!(" {} ", e.side), Style::default().bg(if buy { UP } else { DOWN }).fg(Color::Black).add_modifier(Modifier::BOLD)),
+                Span::raw(format!(" {}  #{}", e.symbol, e.ticket)),
+            ]),
+            Line::from(Span::styled(format!("open {}   now {}", fmt_px(e.open, app.digits), fmt_px(now, app.digits)), Style::default().fg(DIM))),
+            Line::from(""),
+            field("SL", 0, &e.sl, sl_hint),
+            field("TP", 1, &e.tp, tp_hint),
+            Line::from(""),
+            Line::from(keys),
+            Line::from(vec![Span::styled(" Esc ", Style::default().bg(DIM)), Span::raw(" cancel")]),
+        ])
+        .block(Block::bordered().title(" Stop loss / Take profit ").border_style(Style::default().fg(Color::Cyan)));
+        f.render_widget(Clear, r);
+        f.render_widget(p, r);
+    }
+    if let Some((side, text)) = &app.ticket {
+        let area = f.area();
+        let w = 46u16.min(area.width.saturating_sub(4));
+        let r = Rect { x: area.x + (area.width.saturating_sub(w)) / 2, y: area.y + area.height / 2 - 4, width: w, height: 8 };
+        let buy = *side == "BUY";
+        let color = if buy { UP } else { DOWN };
+        let q = app.watch.iter().find(|q| q.name == app.symbol);
+        let px = q.map(|q| if buy { q.ask } else { q.bid }).filter(|p| *p > 0.0);
+        let price = px.map(|p| format!("at market ≈ {:.*}", app.digits as usize, p)).unwrap_or_else(|| "at market".into());
+        let real = if app.is_demo() { Span::styled("demo", Style::default().fg(DIM)) } else { Span::styled("REAL money", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)) };
+        let p = Paragraph::new(vec![
+            Line::from(vec![Span::styled(format!(" {side} "), Style::default().bg(color).fg(Color::Black).add_modifier(Modifier::BOLD)), Span::raw(format!(" {}  ", app.symbol)), real]),
+            Line::from(""),
+            Line::from(vec![
+                Span::raw("Lots  "),
+                Span::styled(format!(" {text:<8}"), Style::default().bg(Color::Rgb(40, 44, 52)).add_modifier(Modifier::BOLD)),
+                Span::styled("▏", Style::default().fg(Color::Cyan)),
+                Span::styled(format!("  min {}", app.fmt_lots(app.lot_min)), Style::default().fg(DIM)),
+            ]),
+            Line::from(Span::styled(price, Style::default().fg(DIM))),
+            Line::from(""),
+            Line::from(vec![
+                Span::styled(" Enter ", Style::default().bg(color).fg(Color::Black)),
+                Span::raw(format!(" {}   ", side.to_lowercase())),
+                Span::styled(" ↑↓ ", Style::default().bg(DIM)),
+                Span::raw(" or type   "),
+                Span::styled(" Esc ", Style::default().bg(DIM)),
+                Span::raw(" cancel"),
+            ]),
+        ])
+        .block(Block::bordered().title(" New order ").border_style(Style::default().fg(color)));
+        f.render_widget(Clear, r);
+        f.render_widget(p, r);
+    }
+    if let Some((desc, _)) = &app.confirm {
+        let area = f.area();
+        let w = (desc.len() as u16 + 10).clamp(40, area.width.saturating_sub(4));
+        let r = Rect { x: area.x + (area.width.saturating_sub(w)) / 2, y: area.y + area.height / 2 - 3, width: w, height: 5 };
+        f.render_widget(Clear, r);
+        let real = if app.is_demo() { "" } else { "  (REAL money)" };
+        let p = Paragraph::new(vec![
+            Line::from(Span::styled(format!("{desc}{real}"), Style::default().add_modifier(Modifier::BOLD))),
+            Line::from(""),
+            Line::from(vec![Span::styled(" y ", Style::default().bg(UP).fg(Color::Black)), Span::raw(" confirm    "), Span::styled(" any key ", Style::default().bg(DIM)), Span::raw(" cancel")]),
+        ])
+        .block(Block::bordered().title(" Confirm ").border_style(Style::default().fg(Color::Yellow)));
+        f.render_widget(p, r);
+    }
+}
+
+fn draw_accounts(f: &mut Frame, app: &mut App) {
+    let Some(list) = &app.accts else { return };
+    let area = f.area();
+    let h = (list.len() as u16 + 6).min(area.height.saturating_sub(4));
+    let w = 76u16.min(area.width.saturating_sub(4));
+    let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height.saturating_sub(h)) / 3, width: w, height: h };
+    let mut rows: Vec<Row> = list
+        .iter()
+        .map(|(a, on)| {
+            let cur = a.name == app.account_name;
+            Row::new(vec![
+                Cell::from(Span::styled(format!("{}{}", if cur { "▶ " } else { "  " }, a.name), Style::default().add_modifier(if cur { Modifier::BOLD } else { Modifier::empty() }))),
+                Cell::from(a.server.clone()),
+                Cell::from(a.login.to_string()),
+                Cell::from(Span::styled(if *on { "● connected" } else { "○ offline" }, Style::default().fg(if *on { UP } else { DIM }))),
+            ])
+        })
+        .collect();
+    rows.push(Row::new(vec![Cell::from(Span::styled("  + add account", Style::default().fg(Color::Cyan))), Cell::from(""), Cell::from(""), Cell::from("")]));
+    let t = Table::new(rows, [Constraint::Length(22), Constraint::Length(24), Constraint::Length(12), Constraint::Length(12)])
+        .header(Row::new(vec!["  ACCOUNT", "SERVER", "LOGIN", "SESSION"]).style(Style::default().fg(DIM)))
+        .block(Block::bordered().title(" Accounts — ↑↓ Enter switch · n add · Esc close ").border_style(Style::default().fg(Color::Cyan)))
+        .row_highlight_style(Style::default().bg(Color::Rgb(40, 44, 52)));
+    f.render_widget(Clear, r);
+    f.render_stateful_widget(t, r, &mut app.accts_state);
+}
+
+fn draw_header(f: &mut Frame, area: Rect, app: &App) {
+    let mut spans = vec![Span::styled(" mt5 ", Style::default().bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD)), Span::raw(format!(" {} ", app.account_name))];
+    if let Some(s) = &app.summary {
+        let a = &s["account"];
+        let demo = a["is_demo"].as_bool().unwrap_or(false);
+        spans.push(Span::styled(if demo { " DEMO " } else { " REAL " }, Style::default().bg(if demo { UP } else { DOWN }).fg(Color::Black)));
+        spans.push(Span::styled(format!("  {}", a["server"].as_str().unwrap_or("")), Style::default().fg(DIM)));
+        let cur = a["currency"].as_str().unwrap_or("");
+        spans.push(Span::raw(format!("   Balance {:.2} {cur}", a["balance"].as_f64().unwrap_or(0.0))));
+        spans.push(Span::raw(format!("   Equity {:.2}", s["equity"].as_f64().unwrap_or(0.0))));
+        let fl = s["floating_profit"].as_f64().unwrap_or(0.0);
+        let fl = if fl.abs() < 0.005 { 0.0 } else { fl };
+        spans.push(Span::raw("   P/L "));
+        spans.push(Span::styled(format!("{fl:+.2}"), Style::default().fg(if fl > 0.0 { UP } else if fl < 0.0 { DOWN } else { Color::Reset })));
+    } else {
+        spans.push(Span::styled(" connecting…", Style::default().fg(DIM)));
+    }
+    spans.push(Span::styled(format!("   lots {} ", app.lots_str()), Style::default().add_modifier(Modifier::BOLD)));
+    if !app.live && !app.is_demo() && app.summary.is_some() {
+        spans.push(Span::styled(" trading off (no --live) ", Style::default().fg(Color::Yellow)));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn focus_style(app: &App, f: Focus) -> Style {
+    if app.focus == f { Style::default().fg(Color::Cyan) } else { Style::default().fg(DIM) }
+}
+
+fn draw_watch(f: &mut Frame, area: Rect, app: &mut App) {
+    let rows: Vec<Row> = app
+        .watch
+        .iter()
+        .map(|w| {
+            let col = match w.up {
+                Some(true) => UP,
+                Some(false) => DOWN,
+                None => Color::Reset,
+            };
+            let spread = if w.bid > 0.0 { (w.ask - w.bid) * 10f64.powi(w.digits as i32) } else { 0.0 };
+            let bold = if w.name == app.symbol { Modifier::BOLD } else { Modifier::empty() };
+            Row::new(vec![
+                Cell::from(Span::styled(w.name.clone(), Style::default().add_modifier(bold))),
+                Cell::from(Span::styled(if w.bid > 0.0 { fmt_px(w.bid, w.digits) } else { "-".into() }, Style::default().fg(col))),
+                Cell::from(Span::styled(format!("{spread:.0}"), Style::default().fg(DIM))),
+            ])
+        })
+        .collect();
+    let t = Table::new(rows, [Constraint::Length(10), Constraint::Length(11), Constraint::Length(5)])
+        .header(Row::new(vec!["SYMBOL", "BID", "SPRD"]).style(Style::default().fg(DIM)))
+        .block(Block::bordered().title(" Market Watch ").border_style(focus_style(app, Focus::Watch)))
+        .row_highlight_style(if app.focus == Focus::Watch { Style::default().bg(Color::Rgb(40, 44, 52)) } else { Style::default() });
+    f.render_stateful_widget(t, area, &mut app.watch_state);
+}
+
+fn overlays(app: &App) -> Vec<(String, Vec<f64>, Color)> {
+    let closes: Vec<f64> = app.bars.iter().map(|b| b.c).collect();
+    match app.overlay {
+        Overlay::None => vec![],
+        Overlay::Sma => vec![("MA20".into(), ta::sma(&closes, 20), Color::Yellow), ("MA50".into(), ta::sma(&closes, 50), Color::Magenta)],
+        Overlay::Ema => vec![("EMA20".into(), ta::ema(&closes, 20), Color::Yellow), ("EMA50".into(), ta::ema(&closes, 50), Color::Magenta)],
+        Overlay::Bands => {
+            let (m, u, l) = ta::bollinger(&closes, 20, 2.0);
+            vec![("BB20".into(), m, Color::Yellow), ("".into(), u, Color::Cyan), ("".into(), l, Color::Cyan)]
+        }
+    }
+}
+
+/// Returns (plot width, visible bar range) so the oscillator pane lines up.
+struct Edit {
+    ticket: i64,
+    symbol: String,
+    side: String,
+    open: f64,
+    field: usize, // 0 = SL, 1 = TP
+    sl: String,
+    tp: String,
+    /// typing into an untouched field replaces its pre-filled value
+    touched: [bool; 2],
+}
+
+struct Geom {
+    plot: Rect,
+    per: u16,
+    cols: Vec<Bar>,
+    lo: f64,
+    hi: f64,
+}
+
+impl Geom {
+    fn bar_at(&self, x: u16) -> Option<&Bar> {
+        self.cols.get(x.checked_sub(self.plot.x)? as usize / self.per as usize)
+    }
+    /// Price at the middle of screen row `y`.
+    fn price_at(&self, y: u16) -> f64 {
+        let r = y.saturating_sub(self.plot.y) as f64;
+        self.hi - ((r * 2.0 + 1.0) / (self.plot.height as f64 * 2.0)) * (self.hi - self.lo)
+    }
+    /// (bar time, price) under a screen cell
+    fn point_at(&self, x: u16, y: u16) -> Option<(i64, f64)> {
+        Some((self.bar_at(x)?.t, self.price_at(y)))
+    }
+    /// Screen column of the candle holding time `t` (clamped to the plot edges).
+    fn x_of(&self, t: i64) -> u16 {
+        let i = self.cols.partition_point(|b| b.t <= t);
+        self.plot.x + i.saturating_sub(1) as u16 * self.per
+    }
+    fn y_of(&self, p: f64) -> u16 {
+        let r = ((self.hi - p) / (self.hi - self.lo) * self.plot.height as f64).floor();
+        self.plot.y + r.clamp(0.0, self.plot.height as f64 - 1.0) as u16
+    }
+    fn contains(&self, x: u16, y: u16) -> bool {
+        x >= self.plot.x && x < self.plot.x + self.plot.width && y >= self.plot.y && y < self.plot.y + self.plot.height
+    }
+}
+
+/// Merge consecutive bars into one (for zoomed-out views).
+fn merge(b: &[Bar]) -> Bar {
+    Bar {
+        t: b[0].t,
+        o: b[0].o,
+        h: b.iter().map(|x| x.h).fold(f64::MIN, f64::max),
+        l: b.iter().map(|x| x.l).fold(f64::MAX, f64::min),
+        c: b[b.len() - 1].c,
+        ..b[b.len() - 1]
+    }
+}
+
+/// Returns the plot width, cells per column, and for each column the index of its last raw bar.
+fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
+    let (per, group) = ZOOMS[app.zoom.min(ZOOMS.len() - 1)];
+    let ovs = overlays(app);
+    let end = app.bars.len().saturating_sub(app.scroll);
+    let last = app.bars.get(end.wrapping_sub(1)).copied();
+    // every timeframe, the current one highlighted (keys 1-9 pick them in this order)
+    let mut title = vec![Span::styled(format!(" {} ", app.symbol), Style::default().add_modifier(Modifier::BOLD))];
+    for (i, t) in TFS.iter().enumerate() {
+        if i == app.tf {
+            title.push(Span::styled(format!(" {t} "), Style::default().bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD)));
+        } else {
+            title.push(Span::styled(format!(" {t} "), Style::default().fg(DIM)));
+        }
+    }
+    let hovered = app.cross.filter(|_| app.cross_on).and_then(|(x, _)| app.geom.borrow().as_ref().and_then(|g| g.bar_at(x).copied()));
+    if let Some(b) = hovered {
+        title.push(Span::styled(format!(" {} ", human::fmt_time(b.t).get(5..16).unwrap_or("")), Style::default().fg(Color::Black).bg(Color::Gray)));
+    }
+    if let Some(b) = hovered.or(last) {
+        let d = app.digits;
+        title.push(Span::styled(format!(" O {} H {} L {} C {} ", fmt_px(b.o, d), fmt_px(b.h, d), fmt_px(b.l, d), fmt_px(b.c, d)), Style::default().fg(if b.c >= b.o { UP } else { DOWN })));
+    }
+    for (name, _, col) in &ovs {
+        if !name.is_empty() {
+            title.push(Span::styled(format!(" {name}"), Style::default().fg(*col)));
+        }
+    }
+    if group > 1 {
+        title.push(Span::styled(format!("  {group} bars/col "), Style::default().fg(DIM)));
+    }
+    if (app.vscale - 1.0).abs() > 1e-9 {
+        title.push(Span::styled(format!("  ↕{:.1}x ", app.vscale), Style::default().fg(Color::Yellow)));
+    }
+    if app.scroll > 0 {
+        title.push(Span::styled(format!("  ◀ {} bars back (End = latest) ", app.scroll), Style::default().fg(Color::Yellow)));
+    }
+    let block = Block::bordered().title(Line::from(title)).border_style(focus_style(app, Focus::Chart));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let axis_w = 11u16;
+    if inner.width < axis_w + 10 || inner.height < 4 || app.bars.is_empty() {
+        f.render_widget(Paragraph::new(Span::styled(" loading…", Style::default().fg(DIM))), inner);
+        return (inner.width.saturating_sub(axis_w), per, vec![]);
+    }
+    let plot = Rect { x: inner.x, y: inner.y, width: inner.width - axis_w, height: inner.height - 1 };
+    let right_pad = (plot.width / 16).clamp(3, 10); // breathing room before the price axis
+    let cols = (plot.width.saturating_sub(right_pad) / per) as usize;
+    let start = end.saturating_sub(cols * group);
+    app.view.set(cols * group);
+    // columns, grouped from the newest bar backwards
+    let (mut vis, mut idx) = (vec![], vec![]);
+    let mut i = end;
+    while i > start {
+        let s0 = i.saturating_sub(group).max(start);
+        vis.push(merge(&app.bars[s0..i]));
+        idx.push(i - 1);
+        i = s0;
+    }
+    vis.reverse();
+    idx.reverse();
+    let vis = &vis[..];
+
+    let mut lo = vis.iter().map(|b| b.l).fold(f64::MAX, f64::min);
+    let mut hi = vis.iter().map(|b| b.h).fold(f64::MIN, f64::max);
+    for (_, s, _) in &ovs {
+        for &k in &idx {
+            let v = s[k];
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+        }
+    }
+    let pad = ((hi - lo) * 0.04).max(10f64.powi(-(app.digits as i32)));
+    lo -= pad;
+    hi += pad;
+    // squeezed timeline: candles touch side by side, so flatten them to keep the shape readable
+    let flat = match group {
+        1 => 1.0,
+        2..=3 => 0.8,
+        _ => 0.65,
+    };
+    if flat < 1.0 {
+        let (mid, half) = ((hi + lo) / 2.0, (hi - lo) / 2.0 / flat);
+        hi = mid + half;
+        lo = mid - half;
+    }
+    if (app.vscale - 1.0).abs() > 1e-9 {
+        // stretch around the middle of the visible range (stable from tick to tick, unlike the last
+        // price), then pan only as far as needed to keep the latest close on screen
+        let (mid, half) = ((hi + lo) / 2.0, (hi - lo) / 2.0 / app.vscale);
+        hi = mid + half;
+        lo = mid - half;
+        if let Some(c) = vis.last().map(|b| b.c) {
+            let margin = (hi - lo) * 0.05;
+            let shift = if c > hi - margin { c - (hi - margin) } else if c < lo + margin { c - (lo + margin) } else { 0.0 };
+            hi += shift;
+            lo += shift;
+        }
+    }
+    let subs = plot.height as f64 * 2.0;
+    let sub = |p: f64| -> i64 { (((hi - p) / (hi - lo)) * subs).floor().clamp(-1.0, subs) as i64 };
+    let buf = f.buffer_mut();
+
+    // candles: two vertical sub-pixels per cell (▀ ▄ █ for bodies, │ ╵ ╷ for wicks). Bodies take
+    // ~75% of the column like TradingView: whole cells plus a left-half cell (▘ ▖ ▌), so the gap
+    // between candles can be half a cell.
+    let halves = ((per as f64 * 2.0 * 0.75).round() as u16).max(2); // body width in half cells
+    let (full_cells, half_cell) = (halves / 2, halves % 2 == 1);
+    let wick_dx = halves / 4; // the cell holding the body's centre
+    let thin = per == 1; // one candle per cell: half-cell body (▌ ▘ ▖), hairline wick (▏)
+    for (i, b) in vis.iter().enumerate() {
+        let x = plot.x + i as u16 * per;
+        let col = if b.c >= b.o { UP } else { DOWN };
+        let (wt, wb) = (sub(b.h), sub(b.l));
+        let (bt, bb) = (sub(b.o.max(b.c)), sub(b.o.min(b.c)));
+        let kind = |s: i64| if s >= bt && s <= bb { 2 } else if s >= wt && s <= wb { 1 } else { 0 };
+        for r in 0..plot.height {
+            let (u, d) = (kind(r as i64 * 2), kind(r as i64 * 2 + 1));
+            let y = plot.y + r;
+            let mut put = |dx: u16, ch: char| {
+                if let Some(c) = buf.cell_mut((x + dx, y)) {
+                    c.set_char(ch).set_fg(col);
+                }
+            };
+            if u == 2 || d == 2 {
+                // where the wick meets the body a cell can't show both halves: fill it (same on
+                // every body cell, so the body edge stays straight and the wick stays attached)
+                let (top, bottom) = (u >= 1, d >= 1);
+                let (whole, left) = match (top, bottom) {
+                    (true, true) => ('█', '▌'),
+                    (true, false) => ('▀', '▘'),
+                    _ => ('▄', '▖'),
+                };
+                if thin {
+                    put(0, left);
+                    continue;
+                }
+                for dx in 0..full_cells {
+                    put(dx, whole);
+                }
+                if half_cell {
+                    put(full_cells, left);
+                }
+            } else {
+                let ch = match (u, d) {
+                    (1, 1) => '│',
+                    (1, 0) => '╵',
+                    (0, 1) => '╷',
+                    _ => continue,
+                };
+                if thin {
+                    put(0, '▏');
+                } else {
+                    put(wick_dx, ch);
+                }
+            }
+        }
+    }
+    // indicator overlays in empty cells
+    for (_, s, col) in &ovs {
+        for (i, v) in idx.iter().map(|&k| &s[k]).enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
+            let sp = sub(*v);
+            if sp < 0 || sp >= subs as i64 {
+                continue;
+            }
+            let ch = if sp % 2 == 0 { '˙' } else { '.' };
+            for dx in 0..per {
+                if let Some(c) = buf.cell_mut((plot.x + i as u16 * per + dx, plot.y + (sp / 2) as u16)) {
+                    if c.symbol() == " " {
+                        c.set_char(ch).set_fg(*col);
+                    }
+                }
+            }
+        }
+    }
+    // horizontal lines: price, positions (entry/SL/TP), pending orders
+    let mut lines: Vec<(f64, Color, char, String)> = vec![];
+    for p in app.positions().iter().filter(|p| p["symbol"].as_str() == Some(&app.symbol)) {
+        let buy = p["side"].as_str() == Some("BUY");
+        lines.push((p["price_open"].as_f64().unwrap_or(0.0), Color::Blue, '─', format!("{} {}", if buy { "BUY" } else { "SELL" }, p["volume"])));
+        for (k, name, col) in [("sl", "SL", DOWN), ("tp", "TP", UP)] {
+            let px = p[k].as_f64().unwrap_or(0.0);
+            let tag = match app.pnl_at(p, px) {
+                Some(v) => format!("{name} {}", app.money(v)),
+                None => name.to_string(),
+            };
+            lines.push((px, col, '╌', tag));
+        }
+    }
+    for o in app.orders().iter().filter(|o| o["symbol"].as_str() == Some(&app.symbol)) {
+        lines.push((o["price"].as_f64().unwrap_or(0.0), Color::Yellow, '╌', o["order_type"].as_str().unwrap_or("").to_string()));
+    }
+    if let Some(b) = app.bars.last() {
+        lines.push((b.c, Color::White, '┈', String::new()));
+    }
+    let axis_x = plot.x + plot.width;
+    let mut labelled = vec![];
+    for (px, col, ch, tag) in &lines {
+        if *px <= 0.0 || *px < lo || *px > hi {
+            continue;
+        }
+        let r = plot.y + (sub(*px) / 2) as u16;
+        for x in plot.x..axis_x {
+            if let Some(c) = buf.cell_mut((x, r)) {
+                if c.symbol() == " " {
+                    c.set_char(*ch).set_fg(*col);
+                }
+            }
+        }
+        if !tag.is_empty() {
+            buf.set_string(plot.x + 1, r, format!(" {tag} "), Style::default().fg(Color::Black).bg(*col));
+        }
+        buf.set_string(axis_x, r, format!(" {:<w$}", fmt_px(*px, app.digits), w = axis_w as usize - 1), Style::default().fg(Color::Black).bg(*col));
+        labelled.push(r);
+    }
+    // price axis
+    let step = 3;
+    for r in (0..plot.height).step_by(step) {
+        let y = plot.y + r;
+        if labelled.iter().any(|l| l.abs_diff(y) < 1) {
+            continue;
+        }
+        let px = hi - ((r as f64 * 2.0 + 1.0) / subs) * (hi - lo);
+        buf.set_string(axis_x, y, format!(" {}", fmt_px(px, app.digits)), Style::default().fg(DIM));
+    }
+    let geom = Geom { plot, per, cols: vis.to_vec(), lo, hi };
+    // ruler: from the locked point to the second point (or to the mouse while choosing it)
+    let live_b = app.cross.filter(|_| app.ruler_b.is_none()).and_then(|(x, y)| geom.contains(x, y).then(|| geom.point_at(x, y)).flatten());
+    if let (Some(a), Some(b)) = (app.ruler_a.filter(|_| app.cross_on), app.ruler_b.or(live_b)) {
+        draw_ruler(buf, &geom, app, a, b, axis_x, axis_w);
+    } else if let Some(a) = app.ruler_a.filter(|_| app.cross_on) {
+        // locked point, mouse outside the chart: mark it
+        let (x, y) = (geom.x_of(a.0), geom.y_of(a.1));
+        buf.set_string(x, y, "✛", Style::default().fg(Color::White).add_modifier(Modifier::BOLD));
+    }
+    *app.geom.borrow_mut() = Some(geom);
+    // crosshair: dotted lines through empty cells, price and time on the axes
+    if let Some((cx, cy)) = app.cross.filter(|_| app.cross_on).filter(|&(x, y)| x >= plot.x && x < axis_x && y >= plot.y && y < plot.y + plot.height) {
+        let cx = plot.x + (cx - plot.x) / per * per; // snap to the candle
+        let ch_col = Color::Rgb(150, 150, 150);
+        for x in plot.x..axis_x {
+            if let Some(c) = buf.cell_mut((x, cy)) {
+                if (c.symbol() == " " || c.symbol() == "┈") && c.bg == Color::Reset {
+                    c.set_char('┄').set_fg(ch_col);
+                }
+            }
+        }
+        for y in plot.y..plot.y + plot.height {
+            if let Some(c) = buf.cell_mut((cx, y)) {
+                if (c.symbol() == " " || c.symbol() == "┈") && c.bg == Color::Reset {
+                    c.set_char('┆').set_fg(ch_col);
+                }
+            }
+        }
+        let g = Geom { plot, per, cols: vec![], lo, hi };
+        buf.set_string(axis_x, cy, format!(" {:<w$}", fmt_px(g.price_at(cy), app.digits), w = axis_w as usize - 1), Style::default().fg(Color::Black).bg(Color::Gray));
+    }
+    // time axis
+    let ty = plot.y + plot.height;
+    let daily = app.tf >= 6;
+    let mut x = 0u16;
+    while x + 16 < plot.width {
+        let i = (x / per) as usize;
+        if let Some(b) = vis.get(i) {
+            let s = human::fmt_time(b.t);
+            let label = if daily { s[..10].to_string() } else { s[5..].to_string() };
+            buf.set_string(plot.x + x, ty, format!("┊{label}"), Style::default().fg(DIM));
+        }
+        x += 18;
+    }
+    if let Some((cx, _)) = app.cross.filter(|_| app.cross_on).filter(|&(x, y)| x >= plot.x && x < axis_x && y >= plot.y && y < plot.y + plot.height) {
+        let i = ((cx - plot.x) / per) as usize;
+        if let Some(b) = vis.get(i) {
+            let s = human::fmt_time(b.t);
+            let label = if daily { s[..10].to_string() } else { s[5..16].to_string() };
+            let x = (plot.x + i as u16 * per).min((axis_x).saturating_sub(label.len() as u16 + 2));
+            buf.set_string(x, ty, format!(" {label} "), Style::default().fg(Color::Black).bg(Color::Gray));
+        }
+    }
+    (plot.width, per, idx)
+}
+
+/// "2d 3h", "45m"
+fn fmt_span(secs: i64) -> String {
+    let s = secs.abs();
+    let (d, h, m) = (s / 86400, s % 86400 / 3600, s % 3600 / 60);
+    match (d, h, m) {
+        (0, 0, m) => format!("{m}m"),
+        (0, h, 0) => format!("{h}h"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (d, 0, _) => format!("{d}d"),
+        (d, h, _) => format!("{d}d {h}h"),
+    }
+}
+
+fn draw_ruler(buf: &mut ratatui::buffer::Buffer, g: &Geom, app: &App, a: (i64, f64), b: (i64, f64), axis_x: u16, axis_w: u16) {
+    let up = b.1 >= a.1;
+    let (fg, tint) = if up { (Color::Rgb(41, 98, 255), Color::Rgb(22, 38, 78)) } else { (DOWN, Color::Rgb(72, 26, 28)) };
+    let (xa, ya, xb, yb) = (g.x_of(a.0), g.y_of(a.1), g.x_of(b.0), g.y_of(b.1));
+    let (x0, x1) = (xa.min(xb), xa.max(xb) + g.per.saturating_sub(1).max(1) - 1);
+    let (y0, y1) = (ya.min(yb), ya.max(yb));
+    for y in y0..=y1 {
+        for x in x0..=x1.min(axis_x - 1) {
+            if let Some(c) = buf.cell_mut((x, y)) {
+                c.set_bg(tint);
+            }
+        }
+    }
+    // the measured move
+    let d = b.1 - a.1;
+    let pct = if a.1 != 0.0 { d / a.1 * 100.0 } else { 0.0 };
+    let pts = (d * 10f64.powi(app.digits as i32)).round() as i64;
+    let (ia, ib) = (app.bars.partition_point(|x| x.t < a.0), app.bars.partition_point(|x| x.t < b.0));
+    let bars = ib as i64 - ia as i64;
+    let l1 = format!(" {}{}  ({:+.2}%)  {:+} pts ", if d >= 0.0 { "+" } else { "" }, fmt_px(d, app.digits), pct, pts);
+    let l2 = format!(" {} bar{}  {} ", bars, if bars.abs() == 1 { "" } else { "s" }, fmt_span(b.0 - a.0));
+    let w = l1.chars().count().max(l2.chars().count()) as u16;
+    let lx = xb.min(axis_x.saturating_sub(w)).max(g.plot.x);
+    let ly = if up { yb.saturating_sub(2).max(g.plot.y) } else { (yb + 1).min(g.plot.y + g.plot.height - 2) };
+    let st = Style::default().fg(Color::White).bg(fg).add_modifier(Modifier::BOLD);
+    buf.set_string(lx, ly, format!("{l1:<w$}", w = w as usize), st);
+    buf.set_string(lx, ly + 1, format!("{l2:<w$}", w = w as usize), st);
+    // both ends on the price axis
+    for (p, y) in [(a.1, ya), (b.1, yb)] {
+        buf.set_string(axis_x, y, format!(" {:<w$}", fmt_px(p, app.digits), w = axis_w as usize - 1), Style::default().fg(Color::White).bg(fg));
+    }
+}
+
+fn draw_osc(f: &mut Frame, area: Rect, app: &App, plot_w: u16, per: u16, vis: Vec<usize>) {
+    let closes: Vec<f64> = app.bars.iter().map(|b| b.c).collect();
+    let (title, series, bounds, levels): (&str, Vec<(Vec<f64>, Color)>, Option<(f64, f64)>, Vec<f64>) = match app.osc {
+        Osc::Rsi => ("RSI 14", vec![(ta::rsi(&closes, 14), Color::Magenta)], Some((0.0, 100.0)), vec![30.0, 70.0]),
+        Osc::Macd => {
+            let (l, s, h) = ta::macd(&closes, 12, 26, 9);
+            ("MACD 12 26 9", vec![(h, DIM), (l, Color::Cyan), (s, Color::Yellow)], None, vec![0.0])
+        }
+        Osc::Atr => {
+            let (h, l): (Vec<f64>, Vec<f64>) = app.bars.iter().map(|b| (b.h, b.l)).unzip();
+            ("ATR 14", vec![(ta::atr(&h, &l, &closes, 14), Color::Yellow)], None, vec![])
+        }
+        Osc::None => return,
+    };
+    let block = Block::bordered().title(Span::styled(format!(" {title} "), Style::default().fg(Color::Cyan))).border_style(Style::default().fg(DIM));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if vis.is_empty() || inner.height < 2 {
+        return;
+    }
+    let per = per.max(1) as f64;
+    let (mut lo, mut hi) = bounds.unwrap_or((f64::MAX, f64::MIN));
+    if bounds.is_none() {
+        for (s, _) in &series {
+            for v in vis.iter().map(|&k| &s[k]) {
+                if v.is_finite() {
+                    lo = lo.min(*v);
+                    hi = hi.max(*v);
+                }
+            }
+        }
+        if lo > hi {
+            return;
+        }
+        if hi - lo < 1e-12 {
+            hi = lo + 1.0;
+        }
+    }
+    let w = plot_w.min(inner.width) as f64;
+    let canvas_area = Rect { width: plot_w.min(inner.width), ..inner };
+    let macd_hist = app.osc == Osc::Macd;
+    let canvas = Canvas::default().marker(Marker::Braille).x_bounds([0.0, w]).y_bounds([lo, hi]).paint(|ctx| {
+        for lv in &levels {
+            ctx.draw(&CLine { x1: 0.0, y1: *lv, x2: w, y2: *lv, color: Color::Rgb(60, 60, 60) });
+        }
+        for (k, (s, col)) in series.iter().enumerate() {
+            let pts: Vec<(f64, f64)> = vis.iter().map(|&k| &s[k]).enumerate().filter(|(_, v)| v.is_finite()).map(|(i, v)| (i as f64 * per + per / 2.0, *v)).collect();
+            if macd_hist && k == 0 {
+                for (x, y) in &pts {
+                    ctx.draw(&CLine { x1: *x, y1: 0.0, x2: *x, y2: *y, color: if *y >= 0.0 { UP } else { DOWN } });
+                }
+                continue;
+            }
+            for pair in pts.windows(2) {
+                ctx.draw(&CLine { x1: pair[0].0, y1: pair[0].1, x2: pair[1].0, y2: pair[1].1, color: *col });
+            }
+        }
+    });
+    f.render_widget(canvas, canvas_area);
+    let ax = inner.x + plot_w.min(inner.width);
+    let last = series.iter().rev().find_map(|(s, _)| vis.last().and_then(|&k| s.get(k)).copied()).filter(|v| v.is_finite());
+    let buf = f.buffer_mut();
+    buf.set_string(ax, inner.y, format!(" {hi:.2}"), Style::default().fg(DIM));
+    buf.set_string(ax, inner.y + inner.height - 1, format!(" {lo:.2}"), Style::default().fg(DIM));
+    if let Some(v) = last {
+        buf.set_string(ax, inner.y + inner.height / 2, format!(" {v:.2}"), Style::default().fg(Color::White));
+    }
+}
+
+fn draw_bottom(f: &mut Frame, area: Rect, app: &mut App) {
+    let pos = app.positions();
+    let ord = app.orders();
+    let tabs = [format!("Positions ({})", pos.len()), format!("Orders ({})", ord.len()), "History 30d".to_string()];
+    let mut title = vec![Span::raw(" ")];
+    for (i, t) in tabs.iter().enumerate() {
+        let st = if i == app.tab { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default().fg(DIM) };
+        title.push(Span::styled(format!(" {t} "), st));
+        title.push(Span::raw(" "));
+    }
+    title.push(Span::styled(" h: switch ", Style::default().fg(DIM)));
+    let block = Block::bordered().title(Line::from(title)).border_style(focus_style(app, Focus::Bottom));
+    let money = |v: &Value| {
+        let x = v.as_f64().unwrap_or(0.0);
+        Cell::from(Span::styled(format!("{x:+.2}"), Style::default().fg(if x > 0.0 { UP } else if x < 0.0 { DOWN } else { Color::Reset })))
+    };
+    let px = |v: &Value, d: u32| {
+        let x = v.as_f64().unwrap_or(0.0);
+        if x == 0.0 { "-".to_string() } else { fmt_px(x, d) }
+    };
+    let (header, rows, widths): (Vec<&str>, Vec<Row>, Vec<Constraint>) = match app.tab {
+        0 => (
+            vec!["TICKET", "SYMBOL", "SIDE", "LOTS", "OPEN", "NOW", "SL", "TP", "PROFIT"],
+            pos.iter()
+                .map(|p| {
+                    let d = p["digits"].as_u64().unwrap_or(2) as u32;
+                    Row::new(vec![
+                        Cell::from(p["ticket"].to_string()),
+                        Cell::from(p["symbol"].as_str().unwrap_or("").to_string()),
+                        Cell::from(Span::styled(p["side"].as_str().unwrap_or("").to_string(), Style::default().fg(if p["side"] == "BUY" { UP } else { DOWN }))),
+                        Cell::from(p["volume"].to_string()),
+                        Cell::from(px(&p["price_open"], d)),
+                        Cell::from(px(&p["price_current"], d)),
+                        Cell::from(px(&p["sl"], d)),
+                        Cell::from(px(&p["tp"], d)),
+                        money(&p["profit"]),
+                    ])
+                })
+                .collect(),
+            vec![Constraint::Length(12), Constraint::Length(10), Constraint::Length(5), Constraint::Length(6), Constraint::Length(11), Constraint::Length(11), Constraint::Length(11), Constraint::Length(11), Constraint::Length(10)],
+        ),
+        1 => (
+            vec!["TICKET", "SYMBOL", "TYPE", "LOTS", "PRICE", "SL", "TP", "PLACED"],
+            ord.iter()
+                .map(|o| {
+                    let d = o["digits"].as_u64().unwrap_or(2) as u32;
+                    Row::new(vec![
+                        Cell::from(o["ticket"].to_string()),
+                        Cell::from(o["symbol"].as_str().unwrap_or("").to_string()),
+                        Cell::from(o["order_type"].as_str().unwrap_or("").to_string()),
+                        Cell::from(o["volume_current"].to_string()),
+                        Cell::from(px(&o["price"], d)),
+                        Cell::from(px(&o["sl"], d)),
+                        Cell::from(px(&o["tp"], d)),
+                        Cell::from(human::fmt_time(o["time_setup"].as_i64().unwrap_or(0))),
+                    ])
+                })
+                .collect(),
+            vec![Constraint::Length(12), Constraint::Length(10), Constraint::Length(11), Constraint::Length(6), Constraint::Length(11), Constraint::Length(11), Constraint::Length(11), Constraint::Length(17)],
+        ),
+        _ => (
+            vec!["TIME", "SYMBOL", "TYPE", "ENTRY", "LOTS", "PRICE", "PROFIT", "COMMENT"],
+            app.history
+                .iter()
+                .map(|d| {
+                    let entry = match d["entry"].as_i64().unwrap_or(-1) {
+                        0 => "in",
+                        1 => "out",
+                        2 => "inout",
+                        3 => "out_by",
+                        _ => "",
+                    };
+                    let trade = !d["symbol"].as_str().unwrap_or("").is_empty();
+                    Row::new(vec![
+                        Cell::from(Span::styled(human::fmt_time(d["time"].as_i64().unwrap_or(0)), Style::default().fg(DIM))),
+                        Cell::from(d["symbol"].as_str().unwrap_or("").to_string()),
+                        Cell::from(d["side"].as_str().unwrap_or("").to_string()),
+                        Cell::from(if trade { entry } else { "" }),
+                        Cell::from(if trade { d["volume"].to_string() } else { String::new() }),
+                        Cell::from(if trade { d["price"].to_string() } else { String::new() }),
+                        money(&d["profit"]),
+                        Cell::from(Span::styled(d["comment"].as_str().unwrap_or("").to_string(), Style::default().fg(DIM))),
+                    ])
+                })
+                .collect(),
+            vec![Constraint::Length(17), Constraint::Length(10), Constraint::Length(8), Constraint::Length(6), Constraint::Length(6), Constraint::Length(10), Constraint::Length(10), Constraint::Min(10)],
+        ),
+    };
+    let empty = rows.is_empty();
+    let t = Table::new(rows, widths)
+        .header(Row::new(header).style(Style::default().fg(DIM)))
+        .block(block)
+        .row_highlight_style(if app.focus == Focus::Bottom { Style::default().bg(Color::Rgb(40, 44, 52)) } else { Style::default() });
+    f.render_stateful_widget(t, area, &mut app.bottom_state);
+    if empty && area.height > 3 {
+        let r = Rect { x: area.x + 2, y: area.y + 2, width: area.width.saturating_sub(4), height: 1 };
+        f.render_widget(Paragraph::new(Span::styled("(none)", Style::default().fg(DIM))), r);
+    }
+}
+
+fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
+    if let Some((s, err, at)) = &app.status {
+        if at.elapsed() < Duration::from_secs(8) {
+            f.render_widget(Paragraph::new(Span::styled(format!(" {s}"), Style::default().fg(if *err { DOWN } else { UP }))), area);
+            return;
+        }
+    }
+    let keys: [(&str, &str); 17] = [
+        ("b/s", "buy/sell"),
+        ("1-9", "timeframe"),
+        ("a", "accounts"),
+        ("e", "SL/TP"),
+        ("c", "close sel"),
+        ("C/P/L", "close all/win/lose"),
+        ("[ ]", "lots"),
+        ("⇧←→ or +-", "bars"),
+        ("↑↓", "height"),
+        ("←→", "scroll"),
+        ("x", "crosshair · click: measure"),
+        ("Home", "reset view"),
+        ("i", "MA/EMA/BB"),
+        ("o", "RSI/MACD/ATR"),
+        ("Tab", "focus"),
+        ("r", "reload"),
+        ("q", "quit"),
+    ];
+    let mut spans = vec![];
+    for (k, d) in keys {
+        spans.push(Span::styled(format!(" {k} "), Style::default().fg(Color::Black).bg(DIM)));
+        spans.push(Span::raw(format!(" {d}  ")));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}

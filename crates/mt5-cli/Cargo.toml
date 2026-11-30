@@ -1,0 +1,25 @@
+[package]
+name = "mt5-cli"
+description = "mt5: JSON-first MetaTrader 5 command line for scripts and AI agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "mt5"
+path = "src/main.rs"
+
+[dependencies]
+mt5-client.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+rpassword = "7"
+ratatui = "0.29"
+crossterm = { version = "0.28", features = ["event-stream"] }
+futures-util = "0.3"
+tracing-subscriber.workspace = true

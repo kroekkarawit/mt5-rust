@@ -1,0 +1,452 @@
+//! Background session, the way the MT5 terminal works: log in once, stay connected (keepalive,
+//! reconnect on drop), and serve later commands over a Unix socket.
+//!
+//! One daemon per account: `~/.config/mt5-rust/run/<login>@<server>.sock` (directory 0700,
+//! socket 0600, so only this user can drive it). The password is needed only to start it.
+//!
+//! Wire format: the client sends one JSON line `{"op":"exec","argv":[..],"live":bool}` (or
+//! `status` / `stop`), the daemon answers with JSON lines and ends with `{"__exit":code}`.
+
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use clap::Parser;
+use mt5_client::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::RwLock;
+
+use crate::{creds, exec, is_trade, login_session, now, Cli, Creds, Ctx, DaemonCmd, Out};
+
+#[derive(Serialize, Deserialize)]
+struct Req {
+    op: String,
+    #[serde(default)]
+    argv: Vec<String>,
+    #[serde(default)]
+    live: bool,
+}
+
+fn run_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+    std::env::var_os("MT5_RUN_DIR").map(PathBuf::from).unwrap_or_else(|| home.join(".config/mt5-rust/run"))
+}
+
+fn key(server: &str, login: u64) -> String {
+    let s: String = server.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
+    format!("{login}@{s}")
+}
+
+fn sock_path(c: &Creds) -> PathBuf {
+    run_dir().join(format!("{}.sock", key(&c.server, c.login)))
+}
+
+fn log_path(c: &Creds) -> PathBuf {
+    run_dir().join(format!("{}.log", key(&c.server, c.login)))
+}
+
+fn ensure_run_dir() -> Result<()> {
+    let d = run_dir();
+    std::fs::create_dir_all(&d)?;
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+/// argv to replay inside the daemon, without secrets or local-only flags.
+fn forward_argv() -> Vec<String> {
+    let mut out = vec![];
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--password" | "--env-file" => {
+                it.next();
+            }
+            x if x.starts_with("--password=") || x.starts_with("--env-file=") => {}
+            _ => out.push(a),
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ client side
+
+/// Run the command through this account's daemon, starting it first if needed.
+pub async fn forward(cli: &Cli) -> Result<i32> {
+    let c = creds(cli)?;
+    let stream = match UnixStream::connect(sock_path(&c)).await {
+        Ok(s) => s,
+        Err(_) => {
+            start_background(&c).await?;
+            UnixStream::connect(sock_path(&c)).await.context("daemon started but its socket is not answering")?
+        }
+    };
+    call(stream, &Req { op: "exec".into(), argv: forward_argv(), live: cli.live }, Out::stdout(cli)).await
+}
+
+async fn connect_or_start(c: &Creds) -> Result<UnixStream> {
+    match UnixStream::connect(sock_path(c)).await {
+        Ok(s) => Ok(s),
+        Err(_) => {
+            start_background(c).await?;
+            UnixStream::connect(sock_path(c)).await.context("daemon started but its socket is not answering")
+        }
+    }
+}
+
+/// Make sure this account's session is up (starting it if needed).
+pub async fn ensure(c: &Creds) -> Result<()> {
+    connect_or_start(c).await.map(drop)
+}
+
+/// Run one command in the session (`argv` as typed after `mt5`) and collect its JSON values.
+/// An `{"error":..}` reply becomes `Err`.
+pub async fn run_json(c: &Creds, argv: Vec<String>, live: bool) -> Result<(Vec<Value>, i32)> {
+    let s = connect_or_start(c).await?;
+    let (r, mut w) = s.into_split();
+    w.write_all(format!("{}\n", serde_json::to_string(&Req { op: "exec".into(), argv, live })?).as_bytes()).await?;
+    let mut lines = BufReader::new(r).lines();
+    let mut vals = vec![];
+    while let Some(line) = lines.next_line().await? {
+        let v: Value = serde_json::from_str(&line)?;
+        if let Some(code) = v.get("__exit").and_then(Value::as_i64) {
+            if let Some(e) = vals.iter().find_map(|v: &Value| v.get("error").and_then(Value::as_str)) {
+                bail!("{e}");
+            }
+            return Ok((vals, code as i32));
+        }
+        vals.push(v);
+    }
+    bail!("session closed the connection")
+}
+
+/// Start a streaming command (`ticks`, `watch`) in the session; values arrive on the channel until
+/// the returned task is aborted or the session ends.
+pub async fn open_stream(c: &Creds, argv: Vec<String>, tx: tokio::sync::mpsc::UnboundedSender<Value>) -> Result<tokio::task::JoinHandle<()>> {
+    let s = connect_or_start(c).await?;
+    let (r, mut w) = s.into_split();
+    w.write_all(format!("{}\n", serde_json::to_string(&Req { op: "exec".into(), argv, live: false })?).as_bytes()).await?;
+    Ok(tokio::spawn(async move {
+        let _w = w; // closing it tells the session to stop the stream
+        let mut lines = BufReader::new(r).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            match serde_json::from_str::<Value>(&line) {
+                Ok(v) if v.get("__exit").is_some() => break,
+                Ok(v) => {
+                    if tx.send(v).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }))
+}
+
+/// Is a session running for this account?
+pub async fn running(c: &Creds) -> bool {
+    UnixStream::connect(sock_path(c)).await.is_ok()
+}
+
+/// Stop this account's session if one is running.
+pub async fn stop(c: &Creds) -> bool {
+    ask(c, "stop").await.is_some()
+}
+
+async fn call(stream: UnixStream, req: &Req, mut out: Out) -> Result<i32> {
+    let (r, mut w) = stream.into_split();
+    w.write_all(format!("{}\n", serde_json::to_string(req)?).as_bytes()).await?;
+    // keep `w` open: the daemon ends a stream when this side closes
+    let mut lines = BufReader::new(r).lines();
+    while let Some(line) = lines.next_line().await? {
+        let v: Value = serde_json::from_str(&line).context("bad reply from daemon")?;
+        if let Some(code) = v.get("__exit").and_then(Value::as_i64) {
+            return Ok(code as i32);
+        }
+        if out.emit(&v).await.is_err() {
+            return Ok(0); // our stdout closed (e.g. `| head`)
+        }
+    }
+    drop(w);
+    bail!("daemon closed the connection (see {})", run_dir().display())
+}
+
+async fn ask(c: &Creds, op: &str) -> Option<Value> {
+    let s = UnixStream::connect(sock_path(c)).await.ok()?;
+    let (r, mut w) = s.into_split();
+    w.write_all(format!("{}\n", serde_json::to_string(&Req { op: op.into(), argv: vec![], live: false }).ok()?).as_bytes()).await.ok()?;
+    let mut lines = BufReader::new(r).lines();
+    let first = lines.next_line().await.ok()??;
+    serde_json::from_str(&first).ok()
+}
+
+async fn start_background(c: &Creds) -> Result<()> {
+    let pw = c.password.as_deref().with_context(|| format!("no session running for {} and no MT5_PASSWORD to start one", key(&c.server, c.login)))?;
+    ensure_run_dir()?;
+    let log = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(log_path(c))?;
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(["daemon", "run"])
+        .env("MT5_SERVER", &c.server)
+        .env("MT5_LOGIN", c.login.to_string())
+        .env("MT5_PASSWORD", pw) // env, not argv: not visible in `ps`
+        .env_remove("MT5_ALLOW_LIVE")
+        .env_remove("MT5_NO_DAEMON")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(log)
+        .process_group(0); // own process group: Ctrl-C in this shell does not reach it
+    let mut child = cmd.spawn().context("could not start the background session")?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if UnixStream::connect(sock_path(c)).await.is_ok() {
+            return Ok(());
+        }
+        if let Some(status) = child.try_wait()? {
+            let tail = std::fs::read_to_string(log_path(c)).unwrap_or_default();
+            let last: Vec<&str> = tail.lines().rev().take(3).collect();
+            bail!("background session exited ({status}): {}", last.into_iter().rev().collect::<Vec<_>>().join(" | "));
+        }
+    }
+    bail!("background session did not come up in 40s (log: {})", log_path(c).display())
+}
+
+pub async fn command(cli: &Cli, action: DaemonCmd) -> Result<i32> {
+    let mut out = Out::stdout(cli);
+    if let DaemonCmd::List = action {
+        let mut all = vec![];
+        if let Ok(rd) = std::fs::read_dir(run_dir()) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().is_some_and(|x| x == "sock") {
+                    match status_at(&p).await {
+                        Some(v) => all.push(v),
+                        None => {
+                            let _ = std::fs::remove_file(&p); // stale socket
+                        }
+                    }
+                }
+            }
+        }
+        out.emit(&Value::Array(all)).await?;
+        return Ok(0);
+    }
+    let c = creds(cli)?;
+    match action {
+        DaemonCmd::Run => serve(c).await,
+        DaemonCmd::Start => {
+            if ask(&c, "status").await.is_none() {
+                start_background(&c).await?;
+            }
+            out.emit(&ask(&c, "status").await.context("daemon not answering")?).await?;
+            Ok(0)
+        }
+        DaemonCmd::Status => {
+            out.emit(&ask(&c, "status").await.unwrap_or_else(|| json!({ "running": false, "socket": sock_path(&c) }))).await?;
+            Ok(0)
+        }
+        DaemonCmd::Stop => {
+            out.emit(&ask(&c, "stop").await.unwrap_or_else(|| json!({ "running": false }))).await?;
+            Ok(0)
+        }
+        DaemonCmd::List => unreachable!(),
+    }
+}
+
+async fn status_at(p: &std::path::Path) -> Option<Value> {
+    let s = UnixStream::connect(p).await.ok()?;
+    let (r, mut w) = s.into_split();
+    w.write_all(b"{\"op\":\"status\"}\n").await.ok()?;
+    let line = BufReader::new(r).lines().next_line().await.ok()??;
+    serde_json::from_str(&line).ok()
+}
+
+// ------------------------------------------------------------------ daemon side
+
+struct State {
+    creds: Creds,
+    password: String,
+    client: RwLock<Option<Arc<Client>>>,
+    trade_lock: Arc<tokio::sync::Mutex<()>>,
+    started: i64,
+    reconnects: AtomicU32,
+    /// Set when the server rejects the password: never retried, so a bad password cannot lock the account.
+    fatal: StdMutex<Option<String>>,
+}
+
+impl State {
+    /// The live session, reconnecting if the old one dropped.
+    async fn client(&self) -> Result<Arc<Client>> {
+        if let Some(c) = self.client.read().await.as_ref().filter(|c| !c.is_closed()) {
+            return Ok(c.clone());
+        }
+        let mut slot = self.client.write().await;
+        if let Some(c) = slot.as_ref().filter(|c| !c.is_closed()) {
+            return Ok(c.clone());
+        }
+        if let Some(f) = self.fatal.lock().unwrap().clone() {
+            bail!("{f}");
+        }
+        match login_session(&self.creds.server, self.creds.login, &self.password).await {
+            Ok(c) => {
+                if slot.is_some() {
+                    self.reconnects.fetch_add(1, Ordering::SeqCst);
+                    tracing::info!("reconnected to {}", c.host());
+                } else {
+                    let a = c.cached_account();
+                    tracing::info!(host = c.host(), demo = a.as_ref().map(|a| a.is_demo), "logged in");
+                }
+                *slot = Some(c.clone());
+                Ok(c)
+            }
+            Err(e) => {
+                if matches!(e.downcast_ref::<mt5_client::Error>(), Some(mt5_client::Error::LoginFailed(_))) {
+                    let msg = format!("login rejected by the server ({e:#}); not retrying. Fix the password, then `mt5 daemon stop` and run again");
+                    *self.fatal.lock().unwrap() = Some(msg);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn status(&self) -> Value {
+        let c = self.client.read().await.clone();
+        json!({
+            "running": true,
+            "pid": std::process::id(),
+            "server": self.creds.server,
+            "login": self.creds.login,
+            "host": c.as_ref().map(|c| c.host().to_string()),
+            "connected": c.as_ref().is_some_and(|c| !c.is_closed()),
+            "uptime_s": now() - self.started,
+            "reconnects": self.reconnects.load(Ordering::SeqCst),
+            "account": c.as_ref().and_then(|c| c.cached_account()),
+            "error": self.fatal.lock().unwrap().clone(),
+        })
+    }
+}
+
+async fn serve(c: Creds) -> Result<i32> {
+    let password = c.password.clone().context("MT5_PASSWORD is required to start the session")?;
+    ensure_run_dir()?;
+    let path = sock_path(&c);
+    if UnixStream::connect(&path).await.is_ok() {
+        bail!("already running for {} ({})", key(&c.server, c.login), path.display());
+    }
+    let _ = std::fs::remove_file(&path);
+    let st = Arc::new(State { creds: c, password, client: RwLock::new(None), trade_lock: Default::default(), started: now(), reconnects: AtomicU32::new(0), fatal: StdMutex::new(None) });
+    st.client().await?; // fail fast on a bad login, before anyone can connect
+    let listener = UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    tracing::info!("serving on {}", path.display());
+
+    // reconnect in the background so the session is warm when the next command arrives
+    let watcher = {
+        let st = st.clone();
+        tokio::spawn(async move {
+            let mut backoff = 5u64;
+            loop {
+                tokio::time::sleep(Duration::from_secs(backoff)).await;
+                let down = st.client.read().await.as_ref().map_or(true, |c| c.is_closed());
+                if !down || st.fatal.lock().unwrap().is_some() {
+                    backoff = 5;
+                    continue;
+                }
+                tracing::warn!("connection lost, reconnecting");
+                match st.client().await {
+                    Ok(_) => backoff = 5,
+                    Err(e) => {
+                        tracing::warn!("reconnect failed: {e:#}");
+                        backoff = (backoff * 2).min(60);
+                    }
+                }
+            }
+        })
+    };
+
+    use tokio::signal::unix::{signal, SignalKind};
+    let (mut term, mut int, mut hup) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?, signal(SignalKind::hangup())?);
+    let (stop_tx, mut stop_rx) = tokio::sync::mpsc::channel::<()>(1);
+    loop {
+        tokio::select! {
+            a = listener.accept() => match a {
+                Ok((s, _)) => { tokio::spawn(handle(st.clone(), s, stop_tx.clone())); }
+                Err(e) => tracing::warn!("accept: {e}"),
+            },
+            _ = term.recv() => break,
+            _ = int.recv() => break,
+            _ = hup.recv() => {} // survive the terminal that started us closing
+            _ = stop_rx.recv() => break,
+        }
+    }
+    watcher.abort();
+    let _ = std::fs::remove_file(&path);
+    if let Some(c) = st.client.read().await.clone() {
+        c.logout().await;
+    }
+    tracing::info!("stopped");
+    Ok(0)
+}
+
+async fn handle(st: Arc<State>, s: UnixStream, stop: tokio::sync::mpsc::Sender<()>) {
+    let (r, w) = s.into_split();
+    let mut lines = BufReader::new(r).lines();
+    let mut out = Out::Sock(w);
+    let Ok(Some(line)) = lines.next_line().await else { return };
+    let code = match serde_json::from_str::<Req>(&line) {
+        Err(e) => fail(&mut out, anyhow::anyhow!("bad request: {e}")).await,
+        Ok(req) => match req.op.as_str() {
+            "status" => {
+                let _ = out.emit(&st.status().await).await;
+                0
+            }
+            "stop" => {
+                let _ = out.emit(&json!({ "running": false, "stopped": true })).await;
+                let _ = stop.send(()).await;
+                0
+            }
+            "exec" => {
+                match Cli::try_parse_from(std::iter::once("mt5".to_string()).chain(req.argv)) {
+                    Err(e) => fail(&mut out, anyhow::anyhow!("{}", e.to_string().trim())).await,
+                    Ok(cli) => match st.client().await {
+                        Err(e) => fail(&mut out, e).await,
+                        Ok(client) => {
+                            let ctx = Ctx { client, live: req.live, trade_lock: st.trade_lock.clone() };
+                            let Some(cmd) = cli.cmd.as_ref() else {
+                                let _ = out.emit(&json!({ "error": "no command" })).await;
+                                let _ = out.emit(&json!({ "__exit": 1 })).await;
+                                return;
+                            };
+                            let res = if is_trade(cmd) {
+                                // never abandon an order half-way because the caller hung up
+                                exec(cmd, &ctx, &mut out).await
+                            } else {
+                                tokio::select! {
+                                    r = exec(cmd, &ctx, &mut out) => r,
+                                    _ = async { while let Ok(Some(_)) = lines.next_line().await {} } => return, // caller hung up
+                                }
+                            };
+                            match res {
+                                Ok(c) => c,
+                                Err(e) => fail(&mut out, e).await,
+                            }
+                        }
+                    },
+                }
+            }
+            op => fail(&mut out, anyhow::anyhow!("unknown op {op}")).await,
+        },
+    };
+    let _ = out.emit(&json!({ "__exit": code })).await;
+}
+
+async fn fail(out: &mut Out, e: anyhow::Error) -> i32 {
+    let _ = out.emit(&json!({ "error": format!("{e:#}") })).await;
+    1
+}

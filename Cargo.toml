@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = ["crates/mt5-proto", "crates/mt5-client", "crates/mt5-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/your-org/mt5-rust"
+rust-version = "1.80"
+
+[workspace.dependencies]
+mt5-proto = { path = "crates/mt5-proto" }
+mt5-client = { path = "crates/mt5-client" }
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc", "block-padding"] }
+flate2 = "1"
+rand = "0.8"
+thiserror = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "signal"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+clap = { version = "4", features = ["derive", "env"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }

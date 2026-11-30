@@ -1,0 +1,15 @@
+[package]
+name = "mt5-proto"
+description = "Pure codec for the MetaTrader 5 Web Terminal wire protocol: AES framing, request builders, record parsers. No I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aes.workspace = true
+cbc.workspace = true
+flate2.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+serde.workspace = true
