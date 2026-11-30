@@ -24,7 +24,9 @@ pub async fn run(cli: &Cli, symbol: Option<String>, tf: Option<String>, watch: V
     while let Some(name) = next.take() {
         let creds = accounts::creds(&name)?;
         accounts::set_current(&name)?;
-        match tui::run(creds, name.clone(), cli.live, symbol.clone(), tf.clone(), watch.clone()).await {
+        match // the trading screen is for a person at the keyboard: real accounts trade without --live,
+        // every real order still asks y/n
+        tui::run(creds, name.clone(), true, symbol.clone(), tf.clone(), watch.clone()).await {
             Ok(tui::Exit::Quit) => return Ok(0),
             Ok(tui::Exit::Switch(n)) => next = Some(n),
             Ok(tui::Exit::Add) => match wizard().await {

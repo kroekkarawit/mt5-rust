@@ -65,7 +65,6 @@ Logs go to stderr (`MT5_LOG=mt5_client=debug`), data to stdout.
 
 ```sh
 mt5                        # the last account and chart you used (first run: add-account wizard)
-mt5 --live                 # allow orders on a REAL account
 mt5 -a xm tui GOLD --tf M15 --watch GOLD,EURUSD,BTCUSD
 ```
 
@@ -98,7 +97,7 @@ orders / 30-day history. It remembers symbol, timeframe, zoom, indicators and lo
 | `h` | Positions / Orders / History |
 | `r` / `q` | reload / quit |
 
-Orders on a real account need `--live`. It runs through the same background session as the CLI
+On a real account every order asks y/n first. It runs through the same background session as the CLI
 (about 25 MB RAM in total). Screenshots are rendered from the app itself
 (`MT5_TUI_SNAPSHOT`, `MT5_TUI_SNAPSHOT_HTML`, `MT5_TUI_MASK`).
 

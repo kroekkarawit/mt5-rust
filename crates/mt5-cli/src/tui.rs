@@ -423,7 +423,7 @@ impl App {
             self.info("REAL account: trading is off. Restart with `mt5 tui --live` to allow it", true);
             return;
         }
-        if !demo || always_confirm {
+        if always_confirm {
             self.confirm = Some((desc, argv));
         } else {
             self.exec_trade(argv, desc);
@@ -434,25 +434,24 @@ impl App {
         self.info(format!("{desc} …"), false);
         let (c, live) = (self.creds.clone(), self.live);
         spawn(&self.tx, async move {
-            match daemon::run_json(&c, argv, live).await {
+            let (text, ok) = match daemon::run_json(&c, argv.clone(), live).await {
                 Ok((v, code)) => {
                     let v = v.into_iter().next().unwrap_or_default();
-                    let text = match v.as_array() {
+                    match v.as_array() {
                         Some(list) => {
                             let ok = list.iter().filter(|x| x.pointer("/result/ok").and_then(Value::as_bool).unwrap_or(false)).count();
-                            format!("{desc}: {ok} done, {} failed", list.len() - ok)
+                            (format!("{desc}: {ok} done, {} failed", list.len() - ok), ok == list.len())
                         }
-                        None => {
-                            let name = v.get("retcode_name").and_then(Value::as_str).unwrap_or("?");
-                            let px = v.get("price").and_then(Value::as_f64).unwrap_or(0.0);
-                            let cm = v.get("comment").and_then(Value::as_str).unwrap_or("");
-                            if px > 0.0 { format!("{desc}: {name} @ {px} {cm}") } else { format!("{desc}: {name} {cm}") }
+                        None if code != 0 || v.get("error").is_some() => {
+                            let why = v.get("error").and_then(Value::as_str).map(String::from).unwrap_or_else(|| format!("{} {}", v["retcode_name"].as_str().unwrap_or("?"), v["comment"].as_str().unwrap_or("")));
+                            (format!("✗ {desc} REJECTED: {why}"), false)
                         }
-                    };
-                    Msg::Done(text, code == 0)
+                        None => verify(&c, &argv, &desc, &v).await,
+                    }
                 }
-                Err(e) => Msg::Done(format!("{desc}: {e}"), false),
-            }
+                Err(e) => (format!("✗ {desc}: {e}"), false),
+            };
+            Msg::Done(text, ok)
         });
     }
 
@@ -2100,7 +2099,7 @@ fn draw_bottom(f: &mut Frame, area: Rect, app: &mut App) {
 
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     if let Some((s, err, at)) = &app.status {
-        if at.elapsed() < Duration::from_secs(8) {
+        if at.elapsed() < Duration::from_secs(if *err { 30 } else { 10 }) {
             f.render_widget(Paragraph::new(Span::styled(format!(" {s}"), Style::default().fg(if *err { DOWN } else { UP }))), area);
             return;
         }
@@ -2144,4 +2143,91 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::raw(format!(" {d}  ")));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// After the server accepted a trade request: check that what happened is what was asked
+/// (filled volume, fill vs quote, the position on the server, its SL/TP) and say so either way.
+async fn verify(c: &Creds, argv: &[String], desc: &str, v: &Value) -> (String, bool) {
+    let f = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    let flag = |name: &str| argv.iter().position(|a| a == name).and_then(|i| argv.get(i + 1)).and_then(|x| x.parse::<f64>().ok());
+    let positions = || async {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        daemon::run_json(c, args(&["positions"]), false).await.ok().and_then(|(v, _)| v.into_iter().next()).and_then(|v| v.as_array().cloned())
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6 * a.abs().max(1.0);
+    match argv.first().map(String::as_str) {
+        Some(side @ ("buy" | "sell")) => {
+            let want = argv.get(2).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+            let (vol, px) = (f("volume"), f("price"));
+            let quote = if side == "buy" { f("ask") } else { f("bid") };
+            let slip = if quote > 0.0 { (px - quote) * if side == "buy" { 1.0 } else { -1.0 } } else { 0.0 };
+            let order = v.get("order").and_then(Value::as_i64).unwrap_or(0);
+            let mut msg = format!("✓ {desc} filled @ {px}");
+            let mut ok = true;
+            if quote > 0.0 && slip.abs() > 1e-9 {
+                msg.push_str(&format!(" (quote {quote}, {} {:.3})", if slip > 0.0 { "worse by" } else { "better by" }, slip.abs()));
+            }
+            if vol > 0.0 && !near(vol, want) {
+                msg = format!("⚠ {desc}: PARTIAL fill {vol} of {want} @ {px}");
+                ok = false;
+            }
+            match positions().await {
+                Some(list) => match list.iter().find(|p| p["ticket"].as_i64() == Some(order)) {
+                    Some(p) => {
+                        let pv = p["volume"].as_f64().unwrap_or(0.0);
+                        if !near(pv, want) {
+                            msg = format!("⚠ {desc}: position #{order} has {pv} lots, asked {want}");
+                            ok = false;
+                        } else if ok {
+                            msg.push_str(&format!(" — position #{order} confirmed"));
+                        }
+                    }
+                    None if order > 0 => {
+                        msg = format!("⚠ {desc}: accepted (order #{order}) but no such position on the server — check Positions");
+                        ok = false;
+                    }
+                    None => {}
+                },
+                None => msg.push_str(" — could not re-read positions"),
+            }
+            (msg, ok)
+        }
+        Some("modify") => {
+            let t = argv.get(1).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+            let (sl, tp) = (flag("--sl").unwrap_or(0.0), flag("--tp").unwrap_or(0.0));
+            match positions().await.and_then(|l| l.into_iter().find(|p| p["ticket"].as_i64() == Some(t))) {
+                Some(p) => {
+                    let d = p["digits"].as_u64().unwrap_or(3) as i32;
+                    let tol = 0.5 * 10f64.powi(-d);
+                    let (ssl, stp) = (p["sl"].as_f64().unwrap_or(0.0), p["tp"].as_f64().unwrap_or(0.0));
+                    let mut bad = vec![];
+                    if (ssl - sl).abs() > tol {
+                        bad.push(format!("SL is {ssl} on the server, asked {sl}"));
+                    }
+                    if (stp - tp).abs() > tol {
+                        bad.push(format!("TP is {stp} on the server, asked {tp}"));
+                    }
+                    if bad.is_empty() {
+                        (format!("✓ {desc} — server shows SL {ssl} TP {stp}"), true)
+                    } else {
+                        (format!("⚠ {desc}: {}", bad.join(", ")), false)
+                    }
+                }
+                None => (format!("⚠ {desc}: position #{t} not found after the change"), false),
+            }
+        }
+        Some("close") if argv.get(1).is_some_and(|x| x.parse::<i64>().is_ok()) => {
+            let t = argv[1].parse::<i64>().unwrap_or(0);
+            let px = f("price");
+            match positions().await {
+                Some(l) if l.iter().any(|p| p["ticket"].as_i64() == Some(t)) => (format!("⚠ {desc}: accepted @ {px} but #{t} is still open"), false),
+                Some(_) => (format!("✓ {desc} closed @ {px}"), true),
+                None => (format!("✓ {desc} closed @ {px} — could not re-read positions"), true),
+            }
+        }
+        _ => {
+            let name = v.get("retcode_name").and_then(Value::as_str).unwrap_or("done");
+            (format!("✓ {desc}: {name}"), true)
+        }
+    }
 }
