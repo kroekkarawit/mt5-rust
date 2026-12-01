@@ -59,6 +59,8 @@ pub enum EaCmd {
         #[arg(long)]
         close: bool,
     },
+    /// Start a stopped EA again with its saved settings (and its record so far)
+    Resume { id: String },
     /// EAs of this account: settings, state, open trade
     List,
     /// Last lines of an EA's log
@@ -156,13 +158,18 @@ pub struct Host {
     client: ClientFn,
     trade_lock: Arc<tokio::sync::Mutex<()>>,
     tasks: StdMutex<HashMap<String, (tokio::task::JoinHandle<()>, Arc<StdMutex<Live>>)>>,
+    /// account name for alert messages
+    label: String,
+    /// last "paused" alert per EA: a lasting error retries every few seconds, alert once per 30 min
+    paused_alert: StdMutex<HashMap<String, Instant>>,
 }
 
 impl Host {
     pub fn new(account_key: &str, client: ClientFn, trade_lock: Arc<tokio::sync::Mutex<()>>) -> Arc<Host> {
         let dir = accounts::base().join("ea").join(account_key);
         let _ = std::fs::create_dir_all(&dir);
-        Arc::new(Host { dir, client, trade_lock, tasks: Default::default() })
+        let label = account_key.split_once('@').and_then(|(l, s)| Some(crate::alerts::account_label(s, l.parse().ok()?))).unwrap_or_else(|| account_key.to_string());
+        Arc::new(Host { dir, client, trade_lock, tasks: Default::default(), label, paused_alert: Default::default() })
     }
 
     /// Restart every EA that was running when the daemon stopped.
@@ -228,6 +235,21 @@ impl Host {
         let secs = format!("{}:{:02}", human::fmt_time(now), now % 60);
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join(format!("{id}.log"))) {
             let _ = f.write_all(format!("{secs} UTC  {msg}\n").as_bytes()); // one write: lines never interleave
+        }
+        if msg.starts_with("paused") {
+            let mut m = self.paused_alert.lock().unwrap();
+            if m.get(id).is_some_and(|t| t.elapsed() < Duration::from_secs(1800)) {
+                return;
+            }
+            m.insert(id.to_string(), Instant::now());
+        }
+        if let Some(ev) = crate::alerts::ea_event(msg) {
+            let title = match ev {
+                "ea" => format!("🤖 EA {id}"),
+                "trail" => format!("↗️ EA {id}: trailing stop"),
+                _ => format!("⚠️ EA {id}"),
+            };
+            crate::alerts::notify(&self.label, ev, title, msg.to_string());
         }
     }
 
@@ -770,6 +792,25 @@ pub async fn command(cmd: &EaCmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
             host.log(&id, &format!("started: {} {} lots (cap {max_lots}), daily loss {daily_loss}%, max spread {max_spread}{}", sym.name, lots, if *dry_run { ", DRY RUN (no orders)" } else if acct.is_demo { "" } else { ", REAL account" }));
             host.spawn(sv);
             out.emit(&json!({ "started": id, "symbol": sym.name, "lots": lots, "max_lots": max_lots, "daily_loss_pct": daily_loss, "max_spread": max_spread, "real_account": !acct.is_demo, "dry_run": dry_run, "currency": acct.currency, "note": if *dry_run { "dry run: evaluates the last closed bar now, then every new H1 bar; no orders" } else { "first decision when the next H1 bar opens" } })).await?;
+        }
+        EaCmd::Resume { id } => {
+            let Some(mut sv) = host.saved().into_iter().find(|s| s.settings.id == *id) else { bail!("no EA {id} (mt5 ea list)") };
+            if host.running(id).is_some() {
+                bail!("{id} is already running");
+            }
+            let acct = c.account().await?;
+            if !acct.is_demo && !ctx.live && !sv.settings.dry_run {
+                bail!("this is a REAL account: the EA will send real orders. Resume it with --live");
+            }
+            sv.settings.enabled = true;
+            sv.settings.live = !acct.is_demo;
+            sv.state.last_hour = None; // decide on the next bar, not on one missed while stopped
+            host.save(&sv);
+            let s = &sv.settings;
+            host.log(id, &format!("resumed: {} {} lots{}", s.symbol, s.lots, if s.dry_run { ", DRY RUN (no orders)" } else if acct.is_demo { "" } else { ", REAL account" }));
+            let out_v = json!({ "resumed": id, "symbol": s.symbol, "lots": s.lots, "dry_run": s.dry_run, "real_account": !acct.is_demo });
+            host.spawn(sv);
+            out.emit(&out_v).await?;
         }
         EaCmd::Stop { id, close } => {
             let mut stopped = vec![];

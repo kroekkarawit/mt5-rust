@@ -17,7 +17,7 @@ use ratatui::Frame;
 use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
-use crate::{accounts, daemon, human, ta, Creds};
+use crate::{accounts, alerts, daemon, human, ta, Creds};
 
 /// Why the screen closed.
 pub enum Exit {
@@ -115,6 +115,14 @@ enum Msg {
     Tick(Value),
     Done(String, bool),
     Err(String),
+    Info(String),
+    /// an EA was started or stopped: (message, ok)
+    EaDone(String, bool),
+    /// connecting an alert channel: a step, then the result
+    AlertStep(String),
+    AlertTelegram(alerts::Telegram),
+    AlertDiscord(alerts::Discord),
+    AlertFailed(String),
     Accounts(Vec<(accounts::Entry, bool)>),
     Eas(Vec<Value>),
     /// the tick stream of this generation ended (connection lost or session restarted)
@@ -128,6 +136,36 @@ enum Msg {
     /// a summary poll finished without data
     SummaryFailed(String),
 }
+
+/// Something on screen a left click acts on (recorded while drawing).
+#[derive(Clone, Copy)]
+enum Hit {
+    Tf(usize),
+    Account,
+    Tab(usize),
+    /// table body: the row under the click is `offset + (y - top)`
+    Watch { offset: usize },
+    Bottom { offset: usize },
+    Accounts { offset: usize },
+    /// a row of the settings popup
+    Settings { offset: usize },
+    SettingsTab(usize),
+    /// the gear at the top right
+    Gear,
+}
+
+/// What the text box in the settings is asking for.
+#[derive(Clone, Copy, PartialEq)]
+enum Ask {
+    TelegramToken,
+    DiscordWebhook,
+    DisconnectWait,
+}
+
+/// Tabs of the settings popup.
+const SETTINGS_TABS: [&str; 3] = ["Chart", "EAs", "Alerts"];
+const OVERLAY_NAMES: [(Overlay, &str); 4] = [(Overlay::None, "no overlay"), (Overlay::Sma, "MA 20 / 50"), (Overlay::Ema, "EMA 20 / 50"), (Overlay::Bands, "Bollinger Bands 20")];
+const OSC_NAMES: [(Osc, &str); 4] = [(Osc::None, "no oscillator"), (Osc::Rsi, "RSI 14"), (Osc::Macd, "MACD 12 26 9"), (Osc::Atr, "ATR 14")];
 
 struct App {
     creds: Creds,
@@ -188,6 +226,12 @@ struct App {
     summary_busy: bool,
     /// the last frame was the "terminal too small" notice: dialogs are not visible
     too_small: std::cell::Cell<bool>,
+    /// clickable areas of the last frame, in drawing order
+    hits: std::cell::RefCell<Vec<(Rect, Hit)>>,
+    /// mouse pointer shape last asked of the terminal
+    pointer: &'static str,
+    /// what is under the mouse and clickable: (area, is a list row) — drawn highlighted
+    hovered: Option<(Rect, bool)>,
     bottom_state: TableState,
     focus: Focus,
     status: Option<(String, bool, Instant)>,
@@ -198,6 +242,15 @@ struct App {
     ticket: Option<(&'static str, String)>,
     accts: Option<Vec<(accounts::Entry, bool)>>,
     accts_state: TableState,
+    /// `n`: alert settings (channels, then events), edited in place
+    alerts: alerts::Config,
+    /// the settings popup, open on this tab
+    settings: Option<usize>,
+    settings_state: TableState,
+    /// text box over the settings: (what, typed so far)
+    ask: Option<(Ask, String)>,
+    /// a channel is being connected (Telegram waits for Start): the step to show
+    alert_busy: Option<String>,
     /// last saved view (to write only on change)
     saved: View,
     exit: Exit,
@@ -743,6 +796,30 @@ impl App {
                 self.refresh_summary();
             }
             Msg::Err(e) => self.info(e, true),
+            Msg::Info(t) => self.info(t, false),
+            Msg::AlertStep(t) => self.alert_busy = Some(t),
+            Msg::AlertTelegram(t) => {
+                self.alert_busy = None;
+                self.alerts = alerts::load();
+                self.alerts.telegram = Some(t);
+                self.save_alerts();
+                self.info("Telegram connected: the bot sent you a test message", false);
+            }
+            Msg::AlertDiscord(d) => {
+                self.alert_busy = None;
+                self.alerts = alerts::load();
+                self.alerts.discord = Some(d);
+                self.save_alerts();
+                self.info("Discord connected: a test message was posted", false);
+            }
+            Msg::AlertFailed(e) => {
+                self.alert_busy = None;
+                self.info(format!("✗ {e}"), true);
+            }
+            Msg::EaDone(t, ok) => {
+                self.info(t, !ok);
+                self.refresh_eas();
+            }
             Msg::Accounts(list) => {
                 let cur = list.iter().position(|(a, _)| a.name == self.account_name).unwrap_or(0);
                 self.accts_state.select(Some(cur));
@@ -754,7 +831,16 @@ impl App {
     // ------------------------------------------------------------- keys
 
     fn mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) {
-        if self.ticket.is_some() || self.confirm.is_some() || self.accts.is_some() || self.edit.is_some() {
+        if matches!(kind, MouseEventKind::Moved) {
+            self.hover(x, y);
+        }
+        if self.ticket.is_some() || self.confirm.is_some() || self.edit.is_some() || self.ask.is_some() {
+            return;
+        }
+        if kind == MouseEventKind::Down(crossterm::event::MouseButton::Left) && self.click(x, y) {
+            return;
+        }
+        if self.accts.is_some() || self.settings.is_some() {
             return;
         }
         let (inside, pt, per, width) = {
@@ -809,6 +895,319 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn open_settings(&mut self, tab: usize) {
+        self.alerts = alerts::load(); // `mt5 alert` may have changed it
+        self.settings = Some(tab);
+        self.settings_state.select(Some(self.settings_first()));
+        if tab == 1 {
+            self.refresh_eas();
+        }
+    }
+
+    /// Rows of the open settings tab: `Some(item)` can be picked, `None` is a heading or a gap.
+    /// Items count through the groups in order (overlays then oscillators; channels then events).
+    fn settings_rows(&self) -> Vec<Option<usize>> {
+        let grouped = |a: usize, b: usize| -> Vec<Option<usize>> {
+            let mut v = vec![None];
+            v.extend((0..a).map(Some));
+            v.extend([None, None]);
+            v.extend((a..a + b).map(Some));
+            v
+        };
+        match self.settings {
+            Some(0) => grouped(OVERLAY_NAMES.len(), OSC_NAMES.len()),
+            Some(1) => (0..self.eas.len()).map(Some).collect(),
+            _ => grouped(alerts::CHANNELS.len(), alerts::EVENTS.len()),
+        }
+    }
+
+    fn settings_len(&self) -> usize {
+        self.settings_rows().len()
+    }
+
+    /// Next pickable row from `i` going `dir` (±1), skipping headings; stays put at the ends.
+    fn settings_step(&self, i: usize, dir: isize) -> usize {
+        let rows = self.settings_rows();
+        let mut j = i as isize;
+        loop {
+            j += dir;
+            if j < 0 || j >= rows.len() as isize {
+                return i;
+            }
+            if rows[j as usize].is_some() {
+                return j as usize;
+            }
+        }
+    }
+
+    /// First pickable row (row 0 may be a heading).
+    fn settings_first(&self) -> usize {
+        self.settings_rows().iter().position(Option::is_some).unwrap_or(0)
+    }
+
+    /// Enter / Space / click on row `i` of the open settings tab.
+    fn settings_pick(&mut self, row: usize) {
+        let Some(Some(i)) = self.settings_rows().get(row).copied() else { return };
+        match self.settings {
+            Some(0) => {
+                if let Some((o, _)) = OVERLAY_NAMES.get(i) {
+                    self.overlay = *o;
+                } else if let Some((o, _)) = OSC_NAMES.get(i - OVERLAY_NAMES.len()) {
+                    self.osc = *o;
+                }
+                self.save_view();
+            }
+            Some(1) => self.toggle_ea(i),
+            _ => self.toggle_alert(i),
+        }
+    }
+
+    /// Start or stop the EA in row `i`. Starting one that sends real orders asks first.
+    fn toggle_ea(&mut self, i: usize) {
+        let Some(e) = self.eas.get(i) else { return };
+        let id = e["id"].as_str().unwrap_or("").to_string();
+        if e["running"].as_bool() == Some(true) {
+            self.ea_cmd(args(&["ea", "stop", &id]), format!("stop EA {id}"));
+            return;
+        }
+        let dry = e.pointer("/settings/dry_run").and_then(Value::as_bool) == Some(true);
+        if !dry && !self.is_demo() {
+            if !self.live {
+                self.info("REAL account: trading is off. Restart with `mt5 --live` to allow it", true);
+                return;
+            }
+            self.confirm = Some((format!("START EA {id}: it sends REAL orders"), args(&["ea", "resume", &id])));
+        } else {
+            self.ea_cmd(args(&["ea", "resume", &id]), format!("start EA {id}"));
+        }
+    }
+
+    fn ea_cmd(&mut self, argv: Vec<String>, desc: String) {
+        self.info(format!("{desc} …"), false);
+        let (c, live) = (self.creds.clone(), self.live);
+        spawn(&self.tx, async move {
+            match daemon::run_json(&c, argv, live).await {
+                Ok((v, 0)) if v.first().is_some_and(|x| x.get("error").is_none()) => Msg::EaDone(format!("{desc}: done"), true),
+                Ok((v, _)) => Msg::EaDone(format!("✗ {desc}: {}", v.first().and_then(|x| x["error"].as_str()).unwrap_or("failed")), false),
+                Err(e) => Msg::EaDone(format!("✗ {desc}: {e}"), false),
+            }
+        });
+    }
+
+    /// Row `i` of the alert settings: a channel, then the events.
+    fn toggle_alert(&mut self, i: usize) {
+        let c = &mut self.alerts;
+        if let Some(ch) = alerts::CHANNELS.get(i) {
+            let (set, on) = c.channel(ch);
+            if !set && *ch != "mac" {
+                self.ask = Some((if *ch == "telegram" { Ask::TelegramToken } else { Ask::DiscordWebhook }, String::new()));
+                return;
+            }
+            c.set_channel(ch, !on);
+        } else if let Some((k, ..)) = alerts::EVENTS.get(i - alerts::CHANNELS.len()) {
+            let on = c.event_on(k);
+            c.set_event(k, !on);
+        }
+        self.save_alerts();
+    }
+
+    fn save_alerts(&mut self) {
+        if let Err(e) = alerts::save(&self.alerts) {
+            self.info(format!("alerts: {e:#}"), true);
+        }
+    }
+
+    /// `e` on a row of the Alerts tab: change a channel's token / webhook, or the disconnect wait.
+    fn edit_alert_row(&mut self) {
+        let row = self.settings_state.selected().unwrap_or(0);
+        let Some(Some(i)) = self.settings_rows().get(row).copied() else { return };
+        let ask = match alerts::CHANNELS.get(i).copied() {
+            Some("telegram") => Ask::TelegramToken,
+            Some("discord") => Ask::DiscordWebhook,
+            Some(_) => return,
+            None if alerts::EVENTS.get(i - alerts::CHANNELS.len()).is_some_and(|e| e.0 == "disconnect") => Ask::DisconnectWait,
+            None => return,
+        };
+        let text = if ask == Ask::DisconnectWait { format!("{}s", self.alerts.disconnect_after_s) } else { String::new() };
+        self.ask = Some((ask, text));
+    }
+
+    /// Enter in the text box.
+    fn submit_ask(&mut self) {
+        let Some((ask, text)) = self.ask.take() else { return };
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        match ask {
+            Ask::DisconnectWait => match alerts::parse_secs(&text) {
+                Ok(v) => {
+                    self.alerts.disconnect_after_s = v.max(10);
+                    self.save_alerts();
+                }
+                Err(e) => self.info(format!("{e:#}"), true),
+            },
+            Ask::TelegramToken => {
+                self.alert_busy = Some("checking the token…".into());
+                let tx = self.tx.clone();
+                spawn(&self.tx, async move {
+                    match alerts::telegram_connect(&text, |m| {
+                        let _ = tx.send(Msg::AlertStep(m));
+                    })
+                    .await
+                    {
+                        Ok(t) => Msg::AlertTelegram(t),
+                        Err(e) => Msg::AlertFailed(format!("Telegram: {e:#}")),
+                    }
+                });
+            }
+            Ask::DiscordWebhook => {
+                self.alert_busy = Some("posting a test message…".into());
+                spawn(&self.tx, async move {
+                    match alerts::discord_connect(&text).await {
+                        Ok(d) => Msg::AlertDiscord(d),
+                        Err(e) => Msg::AlertFailed(format!("Discord: {e:#}")),
+                    }
+                });
+            }
+        }
+    }
+
+    /// A hand over anything clickable, a crosshair over the chart while measuring (OSC 22: Ghostty,
+    /// kitty, WezTerm, foot, xterm; other terminals ignore it).
+    fn hover(&mut self, x: u16, y: u16) {
+        let over = self.hits.borrow().iter().rev().find(|(r, _)| r.contains(ratatui::layout::Position { x, y })).map(|(r, h)| (*r, *h));
+        let blocked = self.ask.is_some() || self.confirm.is_some() || self.ticket.is_some() || self.edit.is_some();
+        // the highlight works in every terminal (iTerm2 and Terminal.app ignore pointer shapes)
+        self.hovered = match over {
+            Some((r, h)) if !blocked => {
+                let row = |offset: usize, ok: bool| ok.then_some((Rect { x: r.x, y, width: r.width, height: 1 }, true)).filter(|_| offset < usize::MAX / 4);
+                let i = |offset: usize| offset.saturating_add((y - r.y) as usize);
+                match h {
+                    Hit::Watch { offset } => row(offset, i(offset) < self.watch.len()),
+                    Hit::Bottom { offset } => {
+                        let len = match self.tab {
+                            0 => self.positions().len(),
+                            1 => self.orders().len(),
+                            2 => self.history.len(),
+                            _ => self.eas.len(),
+                        };
+                        row(offset, i(offset) < len)
+                    }
+                    Hit::Accounts { offset } => row(offset, i(offset) <= self.accts.as_ref().map_or(0, |l| l.len())),
+                    Hit::Settings { offset } => row(offset, self.settings_rows().get(i(offset)).is_some_and(Option::is_some)),
+                    _ => Some((r, false)),
+                }
+            }
+            _ => None,
+        };
+        let over_hit = over.map(|(_, h)| h).filter(|_| self.hovered.is_some());
+        let shape = match over_hit {
+            // popup background (the "cover" rows) is not a button
+            Some(Hit::Settings { offset } | Hit::Accounts { offset }) if offset >= usize::MAX / 4 => "default",
+            Some(_) if self.ask.is_none() && self.confirm.is_none() && self.ticket.is_none() && self.edit.is_none() => "pointer",
+            _ if self.cross_on && self.geom.borrow().as_ref().is_some_and(|g| g.contains(x, y)) => "crosshair",
+            _ => "default",
+        };
+        set_pointer(&mut self.pointer, shape);
+    }
+
+    fn set_tab(&mut self, tab: usize) {
+        self.tab = tab;
+        self.bottom_state.select(Some(0));
+        match self.tab {
+            2 => self.refresh_history(),
+            3 => {
+                self.refresh_eas();
+                self.refresh_ea_log();
+            }
+            _ => {}
+        }
+    }
+
+    /// A left click on a tab, timeframe, list row or the account name: true if it hit one.
+    fn click(&mut self, x: u16, y: u16) -> bool {
+        self.hovered = None; // what was under the mouse may be gone after the click
+        let hit = self.hits.borrow().iter().rev().find(|(r, _)| r.contains(ratatui::layout::Position { x, y })).map(|(r, h)| (*r, *h));
+        if let Some(tab) = self.settings {
+            match hit {
+                Some((r, Hit::Settings { offset })) => {
+                    let i = offset + (y - r.y) as usize;
+                    if self.settings_rows().get(i).is_some_and(Option::is_some) {
+                        self.settings_state.select(Some(i));
+                        self.settings_pick(i);
+                    }
+                }
+                Some((_, Hit::SettingsTab(t))) if t != tab => self.open_settings(t),
+                Some(_) => {}
+                None => self.settings = None,
+            }
+            return true;
+        }
+        if self.accts.is_some() {
+            match hit {
+                Some((r, Hit::Accounts { offset })) => {
+                    let i = offset + (y - r.y) as usize;
+                    if i <= self.accts.as_ref().map_or(0, |l| l.len()) {
+                        self.accts_state.select(Some(i));
+                        self.key(KeyCode::Enter, KeyModifiers::NONE);
+                    }
+                }
+                // a click outside the list closes it
+                _ => self.accts = None,
+            }
+            return true;
+        }
+        let Some((r, hit)) = hit else { return false };
+        let row = |offset: usize| offset + (y - r.y) as usize;
+        match hit {
+            Hit::Tf(i) => {
+                if i != self.tf {
+                    self.tf = i;
+                    self.load_bars();
+                }
+            }
+            Hit::Account => self.key(KeyCode::Char('a'), KeyModifiers::NONE),
+            Hit::Tab(i) => {
+                if i != self.tab {
+                    self.set_tab(i);
+                }
+                self.focus = Focus::Bottom;
+            }
+            Hit::Watch { offset } => {
+                let i = row(offset);
+                if i < self.watch.len() {
+                    self.focus = Focus::Watch;
+                    self.watch_state.select(Some(i));
+                    self.key(KeyCode::Enter, KeyModifiers::NONE);
+                }
+            }
+            Hit::Bottom { offset } => {
+                let i = row(offset);
+                let len = match self.tab {
+                    0 => self.positions().len(),
+                    1 => self.orders().len(),
+                    2 => self.history.len(),
+                    _ => self.eas.len(),
+                };
+                if i < len {
+                    // a second click on the selected position opens its SL/TP editor
+                    let again = self.focus == Focus::Bottom && self.bottom_state.selected() == Some(i);
+                    self.focus = Focus::Bottom;
+                    self.bottom_state.select(Some(i));
+                    match self.tab {
+                        0 if again => self.open_edit(),
+                        3 => self.refresh_ea_log(),
+                        _ => {}
+                    }
+                }
+            }
+            Hit::Gear => self.open_settings(0),
+            Hit::Accounts { .. } | Hit::Settings { .. } | Hit::SettingsTab(_) => {}
+        }
+        true
     }
 
     fn open_edit(&mut self) {
@@ -918,6 +1317,7 @@ impl App {
     }
 
     fn key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        self.hovered = None; // the screen may shift under a still mouse
         if self.edit.is_some() {
             self.edit_key(code);
             return;
@@ -983,8 +1383,22 @@ impl App {
             self.ticket = Some((side, text));
             return;
         }
+        if let Some((_, text)) = self.ask.as_mut() {
+            match code {
+                KeyCode::Esc => self.ask = None,
+                KeyCode::Enter => self.submit_ask(),
+                KeyCode::Backspace => {
+                    text.pop();
+                }
+                KeyCode::Char('u') if mods.contains(KeyModifiers::CONTROL) => text.clear(),
+                KeyCode::Char(c) if !mods.contains(KeyModifiers::CONTROL) => text.push(c),
+                _ => {}
+            }
+            return;
+        }
         if let Some((desc, argv)) = self.confirm.take() {
             match code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter if argv.first().is_some_and(|a| a == "ea") => self.ea_cmd(argv, desc),
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => self.exec_trade(argv, desc),
                 _ => self.info("cancelled", false),
             }
@@ -992,6 +1406,37 @@ impl App {
         }
         if mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
             self.quit = true;
+            return;
+        }
+        if let Some(tab) = self.settings {
+            let n = self.settings_len();
+            let i = self.settings_state.selected().unwrap_or(0);
+            match code {
+                KeyCode::Up => self.settings_state.select(Some(self.settings_step(i, -1))),
+                KeyCode::Down => self.settings_state.select(Some(self.settings_step(i, 1))),
+                KeyCode::Left | KeyCode::BackTab => self.open_settings((tab + SETTINGS_TABS.len() - 1) % SETTINGS_TABS.len()),
+                KeyCode::Right | KeyCode::Tab => self.open_settings((tab + 1) % SETTINGS_TABS.len()),
+                KeyCode::Enter | KeyCode::Char(' ') if i < n => self.settings_pick(i),
+                KeyCode::Char('t') if tab == 2 => {
+                    self.info("sending a test alert…", false);
+                    let c = alerts::load();
+                    spawn(&self.tx, async move {
+                        let r = alerts::test(&c).await;
+                        if r.is_empty() {
+                            return Msg::Err("no alert channel is on".into());
+                        }
+                        let bad: Vec<String> = r.iter().filter_map(|(_, x)| x.as_ref().err().map(|e| format!("{e:#}"))).collect();
+                        if bad.is_empty() {
+                            Msg::Info(format!("test alert sent: {}", r.iter().map(|x| x.0).collect::<Vec<_>>().join(", ")))
+                        } else {
+                            Msg::Err(bad.join("; "))
+                        }
+                    });
+                }
+                KeyCode::Char('e') if tab == 2 => self.edit_alert_row(),
+                KeyCode::Esc | KeyCode::Char(',') | KeyCode::Char('n') | KeyCode::Char('q') => self.settings = None,
+                _ => {}
+            }
             return;
         }
         if let Some(list) = &self.accts {
@@ -1057,18 +1502,9 @@ impl App {
                     Osc::Atr => Osc::None,
                 }
             }
-            KeyCode::Char('h') => {
-                self.tab = (self.tab + 1) % 4;
-                self.bottom_state.select(Some(0));
-                match self.tab {
-                    2 => self.refresh_history(),
-                    3 => {
-                        self.refresh_eas();
-                        self.refresh_ea_log();
-                    }
-                    _ => {}
-                }
-            }
+            KeyCode::Char('h') => self.set_tab((self.tab + 1) % 4),
+            KeyCode::Char(',') => self.open_settings(0),
+            KeyCode::Char('n') => self.open_settings(2),
             KeyCode::Char('a') => {
                 spawn(&self.tx, async move {
                     let mut list = vec![];
@@ -1245,6 +1681,9 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
         eas: vec![],
         history: vec![],
         tab: 0,
+        hits: Default::default(),
+        pointer: "default",
+        hovered: None,
         ea_log: String::new(),
         lot_max: f64::INFINITY,
         reset_lots: false,
@@ -1259,6 +1698,11 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
         edit: None,
         accts: None,
         accts_state: TableState::default().with_selected(Some(0)),
+        alerts: alerts::load(),
+        settings: None,
+        settings_state: TableState::default().with_selected(Some(0)),
+        ask: None,
+        alert_busy: None,
         saved: View::default(),
         exit: Exit::Quit,
         quit: false,
@@ -1292,7 +1736,8 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
         return snapshot(app, rx, &spec).await.map(|_| Exit::Quit);
     }
     let mut term = ratatui::init();
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
+    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture, crossterm::event::EnableBracketedPaste);
+    SCREEN.store(true, std::sync::atomic::Ordering::SeqCst); // logs on stderr would smear the screen
     let mut events = EventStream::new();
     let mut every_sec = tokio::time::interval(Duration::from_secs(1));
     // after a stall (sleep, a slow call) skip missed seconds instead of running them in a burst
@@ -1330,6 +1775,12 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
                             app.mouse(m.kind, m.column, m.row);
                         }
                         Some(Ok(TermEvent::Resize(..))) => urgent = true,
+                        Some(Ok(TermEvent::Paste(p))) => {
+                            urgent = true;
+                            if let Some((_, text)) = app.ask.as_mut() {
+                                text.push_str(p.trim());
+                            }
+                        }
                         Some(Ok(_)) => {}
                         Some(Err(e)) => return Err(e.into()),
                         None => break,
@@ -1368,16 +1819,53 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
     }
     .await;
     app.save_view();
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
-    ratatui::restore();
+    set_pointer(&mut app.pointer, "default");
+    leave_screen(events);
     if let Some(h) = app.stream.take() {
         h.abort();
     }
     res.map(|_| app.exit)
 }
 
+/// Ask the terminal for a mouse pointer shape (only when it changes).
+fn set_pointer(cur: &mut &'static str, shape: &'static str) {
+    if *cur != shape && SCREEN.load(std::sync::atomic::Ordering::Relaxed) {
+        *cur = shape;
+        use std::io::Write;
+        let mut o = std::io::stdout();
+        let _ = write!(o, "\x1b]22;{shape}\x1b\\");
+        let _ = o.flush();
+    }
+}
+
+/// While the trading screen is up, warnings are not written to stderr (unless MT5_LOG is set).
+pub static SCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Back to the shell, clean: stop mouse reports, swallow the ones already sent (with the mouse
+/// moving while `q` is pressed they would land on the prompt as `35;80;12M…`), leave the
+/// alternate screen, and clear what is left of the visible screen.
+fn leave_screen(events: EventStream) {
+    use crossterm::{cursor::MoveTo, execute, terminal::{Clear, ClearType}};
+    let _ = execute!(std::io::stdout(), crossterm::event::DisableMouseCapture, crossterm::event::DisableBracketedPaste);
+    drop(events);
+    let until = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < until {
+        match crossterm::event::poll(Duration::from_millis(30)) {
+            Ok(true) => {
+                let _ = crossterm::event::read();
+            }
+            Ok(false) if Instant::now() + Duration::from_millis(60) > until => break,
+            Ok(false) => {}
+            Err(_) => break,
+        }
+    }
+    ratatui::restore();
+    let _ = execute!(std::io::stdout(), Clear(ClearType::All), MoveTo(0, 0));
+    SCREEN.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Debug/test aid: `MT5_TUI_SNAPSHOT="160x45:5:o~"` waits 5 s for data, presses the keys
-/// (`<` `>` arrows, `~` Tab), renders off-screen and prints the screen as plain text.
+/// (`<` `>` arrows, `~` Tab, `(` Esc, `` ` `` Backspace, `#` Enter, `|` wait 1.5 s for replies), renders off-screen and prints the screen as plain text.
 /// `MT5_TUI_MASK=1`: show the screen as a demo account (for README screenshots): no real
 /// account name, server, login or balance.
 fn mask(app: &mut App) {
@@ -1510,6 +1998,17 @@ async fn snapshot(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<Msg
         let k = keys[i];
         i += 1;
         term.draw(|f| ui(f, &mut app))?; // the mouse and crosshair need the last frame's geometry
+        // `|`: let replies arrive (a list the next click lands on, a reloaded chart)
+        if k == '|' {
+            let until = pump(1.5);
+            loop {
+                tokio::select! {
+                    Some(m) = rx.recv() => app.apply(m).await,
+                    _ = tokio::time::sleep_until(until) => break,
+                }
+            }
+            continue;
+        }
         // mouse: `%x,y;` move, `@x,y;` click, `&x,y;` / `*x,y;` horizontal wheel left / right,
         // `$x,y,x2;` drag from x to x2
         if matches!(k, '%' | '@' | '&' | '*' | '$') {
@@ -1544,6 +2043,8 @@ async fn snapshot(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<Msg
             '^' => KeyCode::Up,
             '_' => KeyCode::Down,
             '(' => KeyCode::Esc,
+            '`' => KeyCode::Backspace,
+            '#' => KeyCode::Enter,
             '{' => KeyCode::Left, // with Shift
             '}' => KeyCode::Right,
             c => KeyCode::Char(c),
@@ -1577,6 +2078,7 @@ async fn snapshot(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<Msg
 // ------------------------------------------------------------------ drawing
 
 fn ui(f: &mut Frame, app: &mut App) {
+    app.hits.borrow_mut().clear();
     let a = f.area();
     let osc_need = if app.osc == Osc::None { 0 } else { 9 };
     if a.width < 90 || a.height < 24 + osc_need {
@@ -1601,6 +2103,29 @@ fn ui(f: &mut Frame, app: &mut App) {
     draw_footer(f, footer, app);
     if app.accts.is_some() {
         draw_accounts(f, app);
+    }
+    if app.settings.is_some() {
+        draw_settings(f, app);
+    }
+    if app.ask.is_some() {
+        draw_ask(f, app);
+    }
+    if let Some((r, is_row)) = app.hovered {
+        let r = r.intersection(f.area());
+        let buf = f.buffer_mut();
+        for yy in r.top()..r.bottom() {
+            for xx in r.left()..r.right() {
+                let c = &mut buf[(xx, yy)];
+                if is_row {
+                    c.set_bg(Color::Rgb(52, 58, 70));
+                } else {
+                    c.modifier.insert(Modifier::UNDERLINED | Modifier::BOLD);
+                    if c.bg == Color::Reset {
+                        c.set_bg(Color::Rgb(52, 58, 70));
+                    }
+                }
+            }
+        }
     }
     if let Some(e) = &app.edit {
         let area = f.area();
@@ -1706,6 +2231,144 @@ fn ui(f: &mut Frame, app: &mut App) {
     }
 }
 
+/// The text box for a token, a webhook or the disconnect wait.
+fn draw_ask(f: &mut Frame, app: &App) {
+    let Some((ask, text)) = &app.ask else { return };
+    let (title, help): (&str, &[&str]) = match ask {
+        Ask::TelegramToken => (" Connect Telegram ", &["1. In Telegram, open @BotFather and send /newbot, pick a name", "2. Paste the token it gives you here and press Enter", "3. Then open your bot's chat and press Start (we wait 2 min)"]),
+        Ask::DiscordWebhook => (" Connect Discord ", &["Server settings → Integrations → Webhooks → New Webhook,", "pick the channel, Copy Webhook URL, paste it here, Enter"]),
+        Ask::DisconnectWait => (" Alert when offline longer than ", &["e.g. 90s, 3m, 10m"]),
+    };
+    let area = f.area();
+    let w = 72u16.min(area.width.saturating_sub(4));
+    let h = help.len() as u16 + 6;
+    let r = Rect { x: area.x + (area.width.saturating_sub(w)) / 2, y: area.y + area.height.saturating_sub(h) / 2, width: w, height: h };
+    // a secret shows only its last 4 characters
+    let shown: String = if *ask == Ask::DisconnectWait {
+        text.clone()
+    } else {
+        let n = text.chars().count();
+        text.chars().enumerate().map(|(i, c)| if i + 4 < n { '•' } else { c }).collect()
+    };
+    let room = w.saturating_sub(6) as usize;
+    let tail: String = shown.chars().rev().take(room).collect::<Vec<_>>().into_iter().rev().collect();
+    let mut lines: Vec<Line> = help.iter().map(|l| Line::from(Span::styled(*l, Style::default().fg(DIM)))).collect();
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![Span::styled(format!(" {tail}"), Style::default().bg(Color::Rgb(40, 44, 52)).add_modifier(Modifier::BOLD)), Span::styled("▏", Style::default().fg(Color::Cyan))]));
+    lines.push(Line::from(vec![Span::styled(" Enter ", Style::default().bg(UP).fg(Color::Black)), Span::raw(" save   "), Span::styled(" Esc ", Style::default().bg(DIM)), Span::raw(" cancel")]));
+    f.render_widget(Clear, r);
+    f.render_widget(Paragraph::new(lines).block(Block::bordered().title(title).border_style(Style::default().fg(Color::Cyan))), r);
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+fn draw_settings(f: &mut Frame, app: &mut App) {
+    let Some(tab) = app.settings else { return };
+    let area = f.area();
+    let rows_n = (alerts::CHANNELS.len() + alerts::EVENTS.len()).max(OVERLAY_NAMES.len() + OSC_NAMES.len()) as u16 + 3;
+    let h = (rows_n + 6).min(area.height.saturating_sub(2));
+    let w = 84u16.min(area.width.saturating_sub(4));
+    let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height.saturating_sub(h)) / 3, width: w, height: h };
+    f.render_widget(Clear, r);
+    let block = Block::bordered().title(" ⚙ Settings — ←→ tab · ↑↓ · Space/click · Esc close ").border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    // tab strip
+    let mut x = inner.x + 1;
+    let mut strip = vec![Span::raw(" ")];
+    for (i, t) in SETTINGS_TABS.iter().enumerate() {
+        let span = Span::styled(format!(" {t} "), if i == tab { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default().fg(DIM) });
+        let sw = span.width() as u16;
+        app.hits.borrow_mut().push((Rect { x, y: inner.y, width: sw, height: 1 }, Hit::SettingsTab(i)));
+        x += sw + 1;
+        strip.push(span);
+        strip.push(Span::raw(" "));
+    }
+    f.render_widget(Paragraph::new(Line::from(strip)), Rect { height: 1, ..inner });
+    let list = Rect { x: inner.x, y: inner.y + 2, width: inner.width, height: inner.height.saturating_sub(3) };
+    let check = |on: bool| Span::styled(if on { "[✓]" } else { "[ ]" }, Style::default().fg(if on { UP } else { DIM }));
+    let radio = |on: bool| Span::styled(if on { "(●)" } else { "( )" }, Style::default().fg(if on { UP } else { DIM }));
+    let dim = |t: String| Cell::from(Span::styled(t, Style::default().fg(DIM)));
+    let heading = |t: &'static str| Row::new(vec![Cell::from(""), Cell::from(Span::styled(t, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))]);
+    let (header, rows, widths, foot): (Vec<&str>, Vec<Row>, Vec<Constraint>, String) = match tab {
+        0 => {
+            let mut rows = vec![heading("ON THE CHART")];
+            rows.extend(OVERLAY_NAMES.iter().map(|(o, name)| Row::new(vec![Cell::from(radio(app.overlay == *o)), Cell::from(name.to_string())])));
+            rows.extend([Row::new(vec![""]), heading("BELOW THE CHART")]);
+            rows.extend(OSC_NAMES.iter().map(|(o, name)| Row::new(vec![Cell::from(radio(app.osc == *o)), Cell::from(name.to_string())])));
+            (vec![], rows, vec![Constraint::Length(4), Constraint::Min(20)], "pick one in each group · keys: i cycles the overlay, o the oscillator".into())
+        }
+        1 => {
+            let rows = app
+                .eas
+                .iter()
+                .map(|e| {
+                    let on = e["running"].as_bool() == Some(true);
+                    let set = &e["settings"];
+                    let mode = if set["dry_run"].as_bool() == Some(true) { "dry run" } else if set["live"].as_bool() == Some(true) { "REAL" } else { "demo" };
+                    Row::new(vec![
+                        Cell::from(check(on)),
+                        Cell::from(Span::styled(e["id"].as_str().unwrap_or("").to_string(), Style::default().add_modifier(Modifier::BOLD))),
+                        Cell::from(Span::styled(if on { "running" } else { "stopped" }, Style::default().fg(if on { UP } else { DIM }))),
+                        Cell::from(Span::styled(mode, Style::default().fg(if mode == "REAL" { DOWN } else if mode == "dry run" { Color::Yellow } else { Color::Reset }))),
+                        dim(format!("{} lots · {}", set["lots"], set["symbol"].as_str().unwrap_or(""))),
+                    ])
+                })
+                .collect();
+            let foot = if app.eas.is_empty() { "no EA yet — mt5 ea start threecandle --lots 0.01 --dry-run".to_string() } else { "stopping leaves its open trade with its SL · new EA: mt5 ea start …".into() };
+            (vec!["", "EA", "STATUS", "MODE", ""], rows, vec![Constraint::Length(4), Constraint::Length(24), Constraint::Length(9), Constraint::Length(8), Constraint::Min(10)], foot)
+        }
+        _ => {
+            let c = &app.alerts;
+            let mut rows = vec![heading("SEND TO")];
+            rows.extend(alerts::CHANNELS.iter().map(|ch| {
+                let (_, on) = c.channel(ch);
+                let name = match *ch {
+                    "telegram" => "Telegram",
+                    "discord" => "Discord",
+                    _ => "Mac notification",
+                };
+                let note = match *ch {
+                    "telegram" => c.telegram.as_ref().map(|t| format!("bot {} → chat {} · e change", alerts::mask(&t.token), t.chat_id)),
+                    "discord" => c.discord.as_ref().map(|d| format!("webhook {} · e change", alerts::mask(&d.webhook))),
+                    _ => Some(String::new()),
+                }
+                .unwrap_or_else(|| "not set up — click to connect".into());
+                Row::new(vec![Cell::from(check(on)), Cell::from(Line::from(vec![Span::raw(format!("{name:<18}")), Span::styled(note, Style::default().fg(DIM))]))])
+            }));
+            rows.extend([Row::new(vec![""]), heading("ALERT ME WHEN")]);
+            rows.extend(alerts::EVENTS.iter().map(|(k, what, _)| {
+                let extra = if *k == "disconnect" { format!(" (after {}s)", c.disconnect_after_s) } else { String::new() };
+                Row::new(vec![Cell::from(check(c.event_on(k))), Cell::from(format!("{}{extra}", capitalize(what)))])
+            }));
+            (vec![], rows, vec![Constraint::Length(4), Constraint::Min(20)], match &app.alert_busy {
+                Some(b) => format!("⏳ {b}"),
+                None => "Space/click toggles · e on a channel or the wait changes it · t test".into(),
+            })
+        }
+    };
+    let has_header = !header.is_empty();
+    let mut t = Table::new(rows, widths).row_highlight_style(Style::default().bg(Color::Rgb(40, 44, 52)));
+    if has_header {
+        t = t.header(Row::new(header).style(Style::default().fg(DIM)));
+    }
+    f.render_stateful_widget(t, list, &mut app.settings_state);
+    if inner.height > 1 {
+        f.render_widget(Paragraph::new(Span::styled(format!(" {foot}"), Style::default().fg(DIM))), Rect { y: inner.bottom() - 1, height: 1, ..inner });
+    }
+    let top = has_header as u16;
+    let body = Rect { x: list.x, y: list.y + top, width: list.width, height: list.height.saturating_sub(top) };
+    // the popup covers whatever was clickable under it
+    app.hits.borrow_mut().push((r, Hit::Settings { offset: usize::MAX / 2 }));
+    app.hits.borrow_mut().push((body, Hit::Settings { offset: app.settings_state.offset() }));
+    // tab hits were pushed before the cover: push them again on top
+    let tabs: Vec<(Rect, Hit)> = app.hits.borrow().iter().filter(|(_, h)| matches!(h, Hit::SettingsTab(_))).cloned().collect();
+    app.hits.borrow_mut().extend(tabs);
+}
+
 fn draw_accounts(f: &mut Frame, app: &mut App) {
     let Some(list) = &app.accts else { return };
     let area = f.area();
@@ -1731,10 +2394,16 @@ fn draw_accounts(f: &mut Frame, app: &mut App) {
         .row_highlight_style(Style::default().bg(Color::Rgb(40, 44, 52)));
     f.render_widget(Clear, r);
     f.render_stateful_widget(t, r, &mut app.accts_state);
+    let body = Rect { x: r.x + 1, y: r.y + 2, width: r.width.saturating_sub(2), height: r.height.saturating_sub(3) };
+    // the popup covers whatever was clickable under it
+    app.hits.borrow_mut().push((r, Hit::Accounts { offset: usize::MAX / 2 }));
+    app.hits.borrow_mut().push((body, Hit::Accounts { offset: app.accts_state.offset() }));
 }
 
 fn draw_header(f: &mut Frame, area: Rect, app: &App) {
     let mut spans = vec![Span::styled(" mt5 ", Style::default().bg(Color::Blue).fg(Color::White).add_modifier(Modifier::BOLD)), Span::raw(format!(" {} ", app.account_name))];
+    let w = (spans[0].width() + spans[1].width()) as u16;
+    app.hits.borrow_mut().push((Rect { x: area.x, y: area.y, width: w.min(area.width), height: 1 }, Hit::Account));
     if let Some(s) = &app.summary {
         let a = &s["account"];
         let demo = a["is_demo"].as_bool().unwrap_or(false);
@@ -1771,7 +2440,16 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::styled(format!(" EA {}{other} ", set["strategy"].as_str().unwrap_or("")), Style::default().bg(Color::Rgb(41, 98, 255)).fg(Color::White)));
         spans.push(Span::styled(format!(" ● {state}"), Style::default().fg(color)));
     }
+    // top right: settings (chart indicators, EAs, alerts)
+    let (label, style) = (" ⚙ Settings ", Style::default().fg(Color::White).bg(Color::Rgb(60, 64, 72)));
+    let bw = Span::raw(label).width() as u16;
+    let used: u16 = spans.iter().map(|s| s.width() as u16).sum();
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+    if area.width >= used + bw + 2 {
+        let r = Rect { x: area.right() - bw, y: area.y, width: bw, height: 1 };
+        f.render_widget(Paragraph::new(Span::styled(label, style)), r);
+        app.hits.borrow_mut().push((r, Hit::Gear));
+    }
 }
 
 fn focus_style(app: &App, f: Focus) -> Style {
@@ -1802,6 +2480,8 @@ fn draw_watch(f: &mut Frame, area: Rect, app: &mut App) {
         .block(Block::bordered().title(" Market Watch ").border_style(focus_style(app, Focus::Watch)))
         .row_highlight_style(if app.focus == Focus::Watch { Style::default().bg(Color::Rgb(40, 44, 52)) } else { Style::default() });
     f.render_stateful_widget(t, area, &mut app.watch_state);
+    let body = Rect { x: area.x + 1, y: area.y + 2, width: area.width.saturating_sub(2), height: area.height.saturating_sub(3) };
+    app.hits.borrow_mut().push((body, Hit::Watch { offset: app.watch_state.offset() }));
 }
 
 fn overlays(app: &App) -> Vec<(String, Vec<f64>, Color)> {
@@ -1886,12 +2566,19 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
     let last = app.bars.get(end.wrapping_sub(1)).copied();
     // every timeframe, the current one highlighted (keys 1-9 pick them in this order)
     let mut title = vec![Span::styled(format!(" {} ", app.symbol), Style::default().add_modifier(Modifier::BOLD))];
+    let mut x = area.x + 1 + title[0].width() as u16;
     for (i, t) in TFS.iter().enumerate() {
-        if i == app.tf {
-            title.push(Span::styled(format!(" {t} "), Style::default().bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD)));
+        let span = if i == app.tf {
+            Span::styled(format!(" {t} "), Style::default().bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD))
         } else {
-            title.push(Span::styled(format!(" {t} "), Style::default().fg(DIM)));
+            Span::styled(format!(" {t} "), Style::default().fg(DIM))
+        };
+        let w = span.width() as u16;
+        if x + w < area.right() {
+            app.hits.borrow_mut().push((Rect { x, y: area.y, width: w, height: 1 }, Hit::Tf(i)));
         }
+        x += w;
+        title.push(span);
     }
     let hovered = app.cross.filter(|_| app.cross_on).and_then(|(x, _)| app.geom.borrow().as_ref().and_then(|g| g.bar_at(x).copied()));
     if let Some(b) = hovered {
@@ -2300,9 +2987,16 @@ fn draw_bottom(f: &mut Frame, area: Rect, app: &mut App) {
     let n_run = app.active_eas().len();
     let tabs = [format!("Positions ({})", pos.len()), format!("Orders ({})", ord.len()), "History 30d".to_string(), if app.eas.is_empty() { "EA".to_string() } else { format!("EA ({n_run}/{})", app.eas.len()) }];
     let mut title = vec![Span::raw(" ")];
+    let mut x = area.x + 2;
     for (i, t) in tabs.iter().enumerate() {
         let st = if i == app.tab { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default().fg(DIM) };
-        title.push(Span::styled(format!(" {t} "), st));
+        let span = Span::styled(format!(" {t} "), st);
+        let w = span.width() as u16;
+        if x + w < area.right() {
+            app.hits.borrow_mut().push((Rect { x, y: area.y, width: w, height: 1 }, Hit::Tab(i)));
+        }
+        x += w + 1;
+        title.push(span);
         title.push(Span::raw(" "));
     }
     title.push(Span::styled(" h: switch ", Style::default().fg(DIM)));
@@ -2399,6 +3093,8 @@ fn draw_bottom(f: &mut Frame, area: Rect, app: &mut App) {
         .block(block)
         .row_highlight_style(if app.focus == Focus::Bottom { Style::default().bg(Color::Rgb(40, 44, 52)) } else { Style::default() });
     f.render_stateful_widget(t, area, &mut app.bottom_state);
+    let body = Rect { x: area.x + 1, y: area.y + 2, width: area.width.saturating_sub(2), height: area.height.saturating_sub(3) };
+    app.hits.borrow_mut().push((body, Hit::Bottom { offset: app.bottom_state.offset() }));
     if empty && area.height > 3 {
         let r = Rect { x: area.x + 2, y: area.y + 2, width: area.width.saturating_sub(4), height: 1 };
         f.render_widget(Paragraph::new(Span::styled("(none)", Style::default().fg(DIM))), r);
@@ -2453,6 +3149,8 @@ fn draw_ea_tab(f: &mut Frame, area: Rect, app: &mut App, block: Block) {
         .header(Row::new(vec!["EA", "STATUS", "MODE", "SYMBOL", "LOTS", "TRADE", "TRADES", "PROFIT", "LAST DECISION"]).style(Style::default().fg(DIM)))
         .row_highlight_style(if app.focus == Focus::Bottom { Style::default().bg(Color::Rgb(40, 44, 52)) } else { Style::default() });
     f.render_stateful_widget(t, top, &mut app.bottom_state);
+    let body = Rect { x: top.x, y: top.y + 1, width: top.width, height: top.height.saturating_sub(1) };
+    app.hits.borrow_mut().push((body, Hit::Bottom { offset: app.bottom_state.offset() }));
     if bottom.height == 0 {
         return;
     }
@@ -2485,10 +3183,11 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         }
     }
     let mut spans = vec![];
-    let keys: [(&str, &str); 17] = [
+    let keys: [(&str, &str); 16] = [
         ("b/s", "buy/sell"),
         ("1-9", "timeframe"),
         ("a", "accounts"),
+        (",", "settings"),
         ("e", "SL/TP"),
         ("c", "close sel"),
         ("C/P/L", "close all/win/lose"),
@@ -2498,8 +3197,6 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         ("←→", "scroll"),
         ("x", "crosshair · click: measure"),
         ("Home", "reset view"),
-        ("i", "MA/EMA/BB"),
-        ("o", "RSI/MACD/ATR"),
         ("Tab", "focus"),
         ("r", "reload"),
         ("q", "quit"),

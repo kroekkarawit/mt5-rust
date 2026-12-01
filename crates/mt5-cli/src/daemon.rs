@@ -420,17 +420,42 @@ async fn serve(c: Creds) -> Result<i32> {
         let _ = st.ea.set(host);
     }
 
+    let label = crate::alerts::account_label(&st.creds.server, st.creds.login);
+    let trades = tokio::spawn(trade_alerts(st.clone(), label.clone()));
     // reconnect in the background so the session is warm when the next command arrives
     let watcher = {
         let st = st.clone();
         tokio::spawn(async move {
             let mut backoff = 5u64;
+            // offline since, and whether "disconnected" went out
+            let mut down_since: Option<std::time::Instant> = None;
+            let mut told = false;
+            let mut told_fatal = false;
             loop {
                 tokio::time::sleep(Duration::from_secs(backoff)).await;
                 let down = st.client.read().await.as_ref().map_or(true, |c| c.is_closed());
-                if !down || st.fatal.lock().unwrap().is_some() {
+                if !down {
+                    if let Some(at) = down_since.take() {
+                        if told {
+                            crate::alerts::notify(&label, "disconnect", "🔌 Back online".into(), format!("reconnected after {}", fmt_dur(at.elapsed())));
+                        }
+                    }
+                    told = false;
                     backoff = 5;
                     continue;
+                }
+                let since = *down_since.get_or_insert_with(std::time::Instant::now);
+                if let Some(f) = st.fatal.lock().unwrap().clone() {
+                    if !told_fatal {
+                        crate::alerts::notify(&label, "disconnect", "⛔ Session stopped trading".into(), f);
+                        told_fatal = true;
+                    }
+                    backoff = 5;
+                    continue;
+                }
+                if !told && since.elapsed().as_secs() >= crate::alerts::load().disconnect_after_s {
+                    crate::alerts::notify(&label, "disconnect", "🔌 Connection lost".into(), format!("offline for {}; reconnecting…", fmt_dur(since.elapsed())));
+                    told = true;
                 }
                 tracing::warn!("connection lost, reconnecting");
                 match st.client().await {
@@ -463,6 +488,7 @@ async fn serve(c: Creds) -> Result<i32> {
         }
     }
     watcher.abort();
+    trades.abort();
     let _ = std::fs::remove_file(&path); // no new commands from here on
     // let an order that is being sent (CLI or EA) finish before the process exits
     let held = tokio::time::timeout(Duration::from_secs(40), st.trade_lock.lock()).await;
@@ -478,6 +504,99 @@ async fn serve(c: Creds) -> Result<i32> {
     }
     tracing::info!("stopped");
     Ok(0)
+}
+
+fn fmt_dur(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 120 { format!("{s}s") } else if s < 7200 { format!("{} min", s / 60) } else { format!("{:.1} h", s as f64 / 3600.0) }
+}
+
+/// Follow the account's deals and send open / close / SL / TP / stop-out alerts. After a
+/// reconnect, positions that vanished while offline are looked up in history.
+async fn trade_alerts(st: Arc<State>, label: String) {
+    use mt5_client::proto::{cmd, records};
+    use std::collections::{HashMap, HashSet, VecDeque};
+    let mut known: HashMap<i64, mt5_client::Position> = HashMap::new();
+    let mut seen: (HashSet<i64>, VecDeque<i64>) = Default::default();
+    let mut first = true;
+    loop {
+        let Some(c) = st.client.read().await.clone().filter(|c| !c.is_closed()) else {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            continue;
+        };
+        let mut rx = c.raw_pushes(); // before the snapshot: nothing in between is missed
+        let ccy = c.cached_account().map(|a| a.currency).unwrap_or_default();
+        match c.positions_and_orders().await {
+            Ok((pos, _)) => {
+                let cur: HashMap<i64, mt5_client::Position> = pos.into_iter().map(|p| (p.ticket, p)).collect();
+                let gone: Vec<mt5_client::Position> = known.values().filter(|p| !cur.contains_key(&p.ticket)).cloned().collect();
+                if !first && !gone.is_empty() {
+                    let t = now();
+                    if let Ok((deals, _)) = c.history(t - 3 * 86400, t + 86400).await {
+                        for p in &gone {
+                            for d in deals.iter().filter(|d| d.position_id == p.ticket && matches!(d.entry, 1 | 3)) {
+                                if seen.0.insert(d.ticket) {
+                                    seen.1.push_back(d.ticket);
+                                    crate::alerts::closed(&label, d, Some(p), &ccy, true);
+                                }
+                            }
+                        }
+                    }
+                }
+                known = cur;
+                first = false;
+            }
+            Err(e) => {
+                tracing::warn!("alerts: positions: {e:#}");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        }
+        loop {
+            let f = match tokio::time::timeout(Duration::from_secs(20), rx.recv()).await {
+                Ok(Ok(f)) => f,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(_)) => break,
+                Err(_) if c.is_closed() => break,
+                Err(_) => continue,
+            };
+            if f.cmd != cmd::TRADE_TRANSACTION {
+                continue;
+            }
+            let Ok(txs) = records::transactions(&f.payload) else { continue };
+            for t in txs {
+                let records::Transaction::Deal { deal, position, .. } = t else { continue };
+                let Some(d) = deal.filter(|d| d.ticket != 0 && !d.symbol.is_empty()) else {
+                    // SL/TP modified (no deal): remember the new levels
+                    if position.ticket != 0 && position.volume > 0.0 {
+                        known.insert(position.ticket, position);
+                    }
+                    continue;
+                };
+                if !seen.0.insert(d.ticket) {
+                    continue;
+                }
+                seen.1.push_back(d.ticket);
+                if seen.1.len() > 500 {
+                    if let Some(old) = seen.1.pop_front() {
+                        seen.0.remove(&old);
+                    }
+                }
+                if d.entry == 0 {
+                    crate::alerts::opened(&label, &d, &position);
+                    known.insert(position.ticket, position);
+                } else {
+                    let prev = known.get(&d.position_id).cloned();
+                    crate::alerts::closed(&label, &d, prev.as_ref(), &ccy, false);
+                    if position.volume > 0.0 && position.ticket != 0 {
+                        known.insert(position.ticket, position); // partly closed
+                    } else {
+                        known.remove(&d.position_id);
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn handle(st: Arc<State>, s: UnixStream, stop: tokio::sync::mpsc::Sender<()>) {

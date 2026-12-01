@@ -8,6 +8,7 @@
 //! (`mt5 daemon`) stays logged in and later commands reuse it.
 
 mod accounts;
+mod alerts;
 mod daemon;
 mod ea;
 mod home;
@@ -226,6 +227,12 @@ pub enum Cmd {
     Probe { server: String },
     /// Remembered server → host entries
     Hosts,
+    /// Telegram / Discord / desktop alerts: SL/TP hit, positions opened and closed, EA orders and
+    /// errors, connection lost. `mt5 alert setup telegram`, then `mt5 alert on|off <channel|event>`
+    Alert {
+        #[command(subcommand)]
+        action: Option<alerts::AlertCmd>,
+    },
     /// Update mt5 to the latest version on GitHub and restart running sessions on it
     Update {
         /// Only say whether a newer version exists
@@ -455,7 +462,14 @@ async fn main() {
     let is_daemon = pre.windows(2).any(|w| w[0] == "daemon" && w[1] == "run");
     let default_log = if is_daemon { "info" } else { "warn" };
     tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+        .with_writer(|| -> Box<dyn std::io::Write> {
+            // quiet while the trading screen is drawn (MT5_LOG asks for the logs anyway)
+            if tui::SCREEN.load(std::sync::atomic::Ordering::Relaxed) && std::env::var_os("MT5_LOG").is_none() {
+                Box::new(std::io::sink())
+            } else {
+                Box::new(std::io::stderr())
+            }
+        })
         .with_ansi(!is_daemon && std::io::stderr().is_terminal())
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("MT5_LOG").unwrap_or_else(|_| default_log.into()))
         .init();
@@ -520,6 +534,7 @@ async fn run(cli: &Cli) -> Result<i32> {
         }
         Cmd::Tui { symbol, tf, watch } => return home::run(cli, symbol.clone(), tf.clone(), watch.clone()).await,
         Cmd::Update { check, github } => return update::command(*check, *github).await,
+        Cmd::Alert { action } => return alerts::command(action.clone()).await,
         _ if cli.no_daemon => {
             let c = creds(cli)?;
             let pw = c.password.as_deref().context("no password: use `mt5 login <name>` or set MT5_PASSWORD")?;
@@ -862,7 +877,7 @@ pub async fn exec(cmd: &Cmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
             out.emit(&Value::Array(list)).await?;
             return Ok(if failed { 2 } else { 0 });
         }
-        Cmd::Login { .. } | Cmd::Accounts { .. } | Cmd::Use { .. } | Cmd::Logout { .. } | Cmd::Servers { .. } | Cmd::Probe { .. } | Cmd::Hosts | Cmd::Update { .. } | Cmd::Hello | Cmd::Daemon { .. } | Cmd::Tui { .. } => bail!("not an account command"),
+        Cmd::Login { .. } | Cmd::Accounts { .. } | Cmd::Use { .. } | Cmd::Logout { .. } | Cmd::Servers { .. } | Cmd::Probe { .. } | Cmd::Hosts | Cmd::Update { .. } | Cmd::Alert { .. } | Cmd::Hello | Cmd::Daemon { .. } | Cmd::Tui { .. } => bail!("not an account command"),
     }
     Ok(0)
 }

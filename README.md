@@ -87,19 +87,20 @@ orders / 30-day history. It remembers symbol, timeframe, zoom, indicators and lo
 | key | action |
 |---|---|
 | `b` / `s` | buy / sell at market: order ticket with lots |
-| `e` | SL / TP of the selected position (`p` pastes the price locked with the crosshair) |
+| `e`, click a selected position again | SL / TP of the selected position (`p` pastes the price locked with the crosshair) |
 | `c` | close the selected position (Orders tab: cancel the selected order) |
 | `C` / `P` / `L` | close all / all winners / all losers (always asks) |
-| `1`–`9` | M1 M5 M15 M30 H1 H4 D1 W1 MN1 |
+| `1`–`9`, click the timeframe | M1 M5 M15 M30 H1 H4 D1 W1 MN1 |
 | `Shift+←` `Shift+→`, `+` `-`, mouse wheel | more / fewer candles (thinner / wider) |
 | `↑` `↓` | stretch / squeeze the price axis |
 | `←` `→` `PgUp` `PgDn`, horizontal wheel / trackpad swipe, drag the chart | scroll back in time (older bars load on demand) |
 | `End` / `Home` | back to now / reset zoom and scale |
 | `x`, mouse | crosshair and ruler |
-| `i` / `o` | cycle overlay MA → EMA → BB / oscillator RSI → MACD → ATR |
-| `a` | accounts: switch, add |
-| `Tab`, `Enter` | focus chart / watchlist / bottom panel, open symbol |
-| `h` | Positions / Orders / History / EA (status and log of the account's EAs) |
+| `i` / `o`, or ⚙ Settings → Chart | cycle overlay MA → EMA → BB / oscillator RSI → MACD → ATR |
+| `a`, click the account name | accounts: switch, add (click a row to switch) |
+| `,`, click **⚙ Settings** (top right) | settings: chart indicators, start / stop EAs, alert channels and events (`n` opens the alerts tab) |
+| `Tab`, `Enter`, click a symbol or row | focus chart / watchlist / bottom panel, open symbol, select a row |
+| `h`, click a tab | Positions / Orders / History / EA (status and log of the account's EAs) |
 | `r` / `q` | reload / quit |
 
 Orders go out at once (only `C` / `P` / `L` ask), and every result is checked against the server:
@@ -120,6 +121,7 @@ mt5 ea start threecandle --symbol XAUUSD --lots 0.01 --live      # real account:
 mt5 ea list                       # status, open trade, trades / wins / profit, last decision
 mt5 ea logs -n 50
 mt5 ea stop [id] [--close]        # the open trade keeps its SL unless --close
+mt5 ea resume <id>                # start a stopped EA again with its settings (or ⚙ Settings → EAs)
 ```
 
 `threecandle` is ThreeCandle v3.10–3.12 (gold, H1): three same-colour H1 bars that break the
@@ -136,6 +138,39 @@ The strategy code (`crates/mt5-ea`) has no I/O and is shared by the live runner 
 backtester. On the research data it reproduces the original JavaScript backtest trade for
 trade (Binance XAUUSDT: 91 trades, PAXG 2020–2026: 549 trades, both M1 paths).
 Backtests are not a promise: the edge comes from strongly trending gold years.
+
+## Alerts
+
+The background session sends alerts to **Telegram**, **Discord** and/or **macOS notifications**
+(`notify-send` on Linux), so they arrive with the trading screen closed.
+
+```sh
+mt5 alert setup telegram    # paste the bot token from @BotFather, press Start in the bot's chat
+mt5 alert setup discord     # paste a channel webhook URL
+mt5 alert setup mac         # desktop notifications, no setup
+mt5 alert                   # what is on
+mt5 alert off open mac      # switch channels and/or events off (or on)
+mt5 alert on trail
+mt5 alert set disconnect 5m # how long offline before "connection lost"
+mt5 alert test
+```
+
+| event | when | default |
+|---|---|---|
+| `open` | a position opened | on |
+| `close` | a position closed by hand, by an EA or a rule | on |
+| `sl` / `tp` | stop loss / take profit hit | on |
+| `stopout` | the broker closed it for margin | on |
+| `ea` | an EA sent an order (or would have, in dry run) | on |
+| `trail` | an EA moved a trailing stop | off |
+| `ea_error` | an EA order was rejected or failed, the EA paused or hit its daily loss lock | on |
+| `disconnect` | offline longer than 3 min (setting), then back online | on |
+
+Settings live in `~/.config/mt5-rust/alerts.json` (mode 0600: it holds the token and webhook)
+and apply to every account at once, without a restart; each message names its account.
+Positions closed while the session was offline are reported when it reconnects. Nothing is
+sent while the computer sleeps: for alerts around the clock, run the session on a machine that
+stays on.
 
 ## Benchmark
 
