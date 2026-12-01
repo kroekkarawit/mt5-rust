@@ -106,7 +106,7 @@ pub fn symbols(p: &[u8]) -> Result<Vec<Symbol>> {
     use std::io::Read;
     let z = p.get(4..).ok_or(Error::ShortFrame(p.len()))?;
     let mut data = Vec::new();
-    flate2::read::ZlibDecoder::new(z).read_to_end(&mut data).map_err(|e| Error::Zlib(e.to_string()))?;
+    flate2::read::ZlibDecoder::new(z).take(256 << 20).read_to_end(&mut data).map_err(|e| Error::Zlib(e.to_string()))?;
     let r = Reader::new(&data);
     let n = r.u32(0)? as usize;
     if n == 0 {
@@ -375,7 +375,9 @@ fn deal_type(t: u32) -> &'static str {
 fn list<T>(r: &Reader, at: usize, size: usize, f: impl Fn(&Reader, usize) -> Result<T>) -> Result<(Vec<T>, usize)> {
     let n = r.u32(at)? as usize;
     let mut o = at + 4;
-    let mut out = Vec::with_capacity(n);
+    // the count comes off the wire: reserve only what the payload could hold (a bad count then
+    // fails on the first short record instead of aborting on a huge allocation)
+    let mut out = Vec::with_capacity(n.min(r.len().saturating_sub(o) / size.max(1) + 1));
     for _ in 0..n {
         out.push(f(r, o)?);
         o += size;

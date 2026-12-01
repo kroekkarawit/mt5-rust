@@ -185,16 +185,39 @@ impl Host {
             .flatten()
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .filter_map(|e| serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok())
+            .filter_map(|e| {
+                let p = e.path();
+                match std::fs::read_to_string(&p).map_err(anyhow::Error::from).and_then(|t| Ok(serde_json::from_str::<Saved>(&t)?)) {
+                    Ok(sv) => Some(sv),
+                    Err(err) => {
+                        // never silently forget an EA (it may own an open trade)
+                        tracing::error!("cannot read EA state {}: {err:#}", p.display());
+                        None
+                    }
+                }
+            })
             .collect();
         out.sort_by(|a, b| a.settings.id.cmp(&b.settings.id));
         out
     }
 
+    /// Write-then-rename with fsync: a crash or flat battery leaves the old or the new state,
+    /// never a torn file (the state holds the ticket of an open trade).
     fn save(&self, sv: &Saved) {
+        use std::io::Write;
         let tmp = self.dir.join(format!(".{}.tmp", sv.settings.id));
-        if std::fs::write(&tmp, serde_json::to_string_pretty(sv).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(tmp, self.file(&sv.settings.id));
+        let wrote = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(serde_json::to_string_pretty(sv).unwrap_or_default().as_bytes())?;
+            f.sync_all()
+        })();
+        match wrote.and_then(|_| std::fs::rename(&tmp, self.file(&sv.settings.id))) {
+            Ok(()) => {
+                if let Ok(d) = std::fs::File::open(&self.dir) {
+                    let _ = d.sync_all();
+                }
+            }
+            Err(e) => tracing::error!("cannot save EA state {}: {e}", sv.settings.id),
         }
     }
 
@@ -204,7 +227,7 @@ impl Host {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         let secs = format!("{}:{:02}", human::fmt_time(now), now % 60);
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join(format!("{id}.log"))) {
-            let _ = writeln!(f, "{secs} UTC  {msg}");
+            let _ = f.write_all(format!("{secs} UTC  {msg}\n").as_bytes()); // one write: lines never interleave
         }
     }
 
@@ -214,6 +237,14 @@ impl Host {
         let h = tokio::spawn(run(self.clone(), sv, live.clone()));
         if let Some((old, _)) = self.tasks.lock().unwrap().insert(id, (h, live)) {
             old.abort();
+        }
+    }
+
+    /// The session is shutting down: stop every EA task (they resume on the next start), so
+    /// none of them logs in again on its own while the process exits.
+    pub fn shutdown(&self) {
+        for (_, (h, _)) in self.tasks.lock().unwrap().drain() {
+            h.abort();
         }
     }
 
@@ -227,11 +258,16 @@ impl Host {
         F: FnOnce(Arc<Client>) -> Fut,
         Fut: Future<Output = mt5_client::Result<T>>,
     {
+        struct Reset<'a>(&'a Client);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.allow_live_trading(false); // also when `ea stop` aborts us mid-call
+            }
+        }
         let _g = self.trade_lock.lock().await;
         c.allow_live_trading(live);
-        let r = f(c.clone()).await;
-        c.allow_live_trading(false);
-        Ok(r?)
+        let _reset = Reset(c);
+        Ok(f(c.clone()).await?)
     }
 }
 
@@ -277,13 +313,19 @@ struct Runner<'a> {
     last_trade_try: Option<Instant>,
     /// position seen gone at this time; settled once history shows its deals
     gone_since: Option<Instant>,
+    last_settle_try: Option<Instant>,
+    /// the bar's evaluation was put off (spread, rejection, data not ready): try again after this
+    retry_at: Option<Instant>,
 }
+
+/// Entries only this long into the H1 bar (the strategy and the backtest enter at its open).
+const ENTRY_WINDOW_MS: i64 = 5 * 60_000;
 
 impl<'a> Runner<'a> {
     async fn new(host: &'a Arc<Host>, c: &'a Arc<Client>, sv: &'a mut Saved, live: &'a Arc<StdMutex<Live>>) -> Result<Runner<'a>> {
         let sym = c.symbol(&sv.settings.symbol).await?;
         c.subscribe_ticks(&[&sym.name]).await?;
-        let series = load_series(c, &sym.name, &sv.settings.params, i64::MAX).await?;
+        let (series, _) = load_series(c, &sym.name, &sv.settings.params, None).await?;
         let a = c.account().await?;
         live.lock().unwrap().symbol = Some(sym.name.clone());
         live.lock().unwrap().error = None;
@@ -299,6 +341,8 @@ impl<'a> Runner<'a> {
             last_balance: Instant::now(),
             last_trade_try: None,
             gone_since: None,
+            last_settle_try: None,
+            retry_at: None,
         })
     }
 
@@ -359,16 +403,25 @@ impl<'a> Runner<'a> {
                 self.save();
             } else if q.time_ms - sent > 60_000 {
                 st.awaiting_fill = None;
-                st.ticket = None;
-                self.save();
-                self.log("order was sent but no position appeared within 60 s; check `mt5 positions`");
+                if let Some(t) = st.ticket {
+                    // the broker confirmed it: keep the ticket; if it is really gone, history settles it
+                    self.save();
+                    self.log(&format!("order #{t} was confirmed but its position is not listed yet; following it by ticket"));
+                } else {
+                    self.save();
+                    self.log("order outcome unknown and no position appeared within 60 s; check `mt5 positions`");
+                }
             }
         }
         let st = &self.sv.state;
         let mine = st.ticket.and_then(|t| positions.iter().find(|p| p.ticket == t).cloned());
         if let (Some(t), None, None) = (st.ticket, &mine, st.awaiting_fill) {
             let since = *self.gone_since.get_or_insert_with(Instant::now);
-            self.settle(t, since.elapsed() > Duration::from_secs(120)).await?;
+            // history is a 30-day request: once every 5 s, not per tick
+            if self.last_settle_try.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+                self.last_settle_try = Some(Instant::now());
+                self.settle(t, since.elapsed() > Duration::from_secs(300)).await?;
+            }
         } else {
             self.gone_since = None;
         }
@@ -384,6 +437,15 @@ impl<'a> Runner<'a> {
         let out: Vec<_> = deals.iter().filter(|d| d.position_id == ticket && d.entry != 0).collect();
         if out.is_empty() && !give_up {
             return Ok(()); // history not updated yet
+        }
+        if out.is_empty() {
+            // gone from the position list for 5 min and nothing in history: stop following it,
+            // but do not book a result we do not know (it would count as a win)
+            self.sv.state.ticket = None;
+            self.gone_since = None;
+            self.save();
+            self.log(&format!("#{ticket} is no longer listed and has no closing deal in history; result not recorded — check `mt5 history`"));
+            return Ok(());
         }
         let profit: f64 = out.iter().map(|d| d.profit).sum();
         let st = &mut self.sv.state;
@@ -444,13 +506,15 @@ impl<'a> Runner<'a> {
             if let Some(nsl) = trail(side, pos.price_open, pos.sl, px, atr, p) {
                 let nsl = round(nsl, self.digits);
                 let point = 10f64.powi(-(self.digits as i32));
-                if (pos.sl == 0.0 || (nsl - pos.sl) * side as f64 >= point) && !set.dry_run && self.may_try() {
-                    let (t, tp) = (pos.ticket, pos.tp);
-                    let r = self.host.trade(self.c, set.live, move |c| async move { c.modify_position(t, nsl, tp).await }).await?;
-                    if r.ok {
-                        self.log(&format!("trailing #{t}: SL {} → {nsl}", pos.sl));
-                    } else {
-                        self.log(&format!("trailing #{t} to {nsl} rejected: {} {}", r.retcode_name, r.comment));
+                // steps of at least 0.05 ATR: a modify per new tick high would flood the server
+                let step = point.max(0.05 * atr);
+                if (pos.sl == 0.0 || (nsl - pos.sl) * side as f64 >= step) && !set.dry_run && self.may_try() {
+                    let t = pos.ticket;
+                    match self.host.trade(self.c, set.live, move |c| async move { c.modify_position(t, Some(nsl), None).await }).await {
+                        Ok(r) if r.ok => self.log(&format!("trailing #{t}: SL {} → {nsl}", pos.sl)),
+                        Ok(r) => self.log(&format!("trailing #{t} to {nsl} rejected: {} {}", r.retcode_name, r.comment)),
+                        // e.g. the stop was hit a moment ago: keep running, the next tick settles it
+                        Err(e) => self.log(&format!("trailing #{t} to {nsl} failed: {e:#}")),
                     }
                 }
             }
@@ -458,7 +522,9 @@ impl<'a> Runner<'a> {
 
         // daily loss limit
         let st = &self.sv.state;
-        if set.daily_loss > 0.0 && st.day_start_equity > 0.0 && equity <= st.day_start_equity * (1.0 - set.daily_loss / 100.0) {
+        // while a closed trade is unsettled its profit is in neither balance nor floating P/L
+        let settled = self.gone_since.is_none();
+        if settled && set.daily_loss > 0.0 && st.day_start_equity > 0.0 && equity <= st.day_start_equity * (1.0 - set.daily_loss / 100.0) {
             if !st.locked {
                 self.sv.state.locked = true;
                 self.save();
@@ -467,44 +533,89 @@ impl<'a> Runner<'a> {
             if let Some(pos) = mine.as_ref().filter(|_| !set.dry_run) {
                 if self.may_try() {
                     let t = pos.ticket;
-                    let r = self.host.trade(self.c, set.live, move |c| async move { c.close_position(t, None).await }).await?;
-                    self.log(&format!("daily loss limit: closing #{t}: {}", if r.ok { "done".to_string() } else { format!("{} {}", r.retcode_name, r.comment) }));
+                    let r = self.host.trade(self.c, set.live, move |c| async move { c.close_position(t, None).await }).await;
+                    self.log(&format!(
+                        "daily loss limit: closing #{t}: {}",
+                        match r {
+                            Ok(r) if r.ok => "done".to_string(),
+                            Ok(r) => format!("{} {}", r.retcode_name, r.comment),
+                            Err(e) => format!("{e:#}"),
+                        }
+                    ));
                 }
             }
         }
 
         // once per H1 bar
+        // `now` is the tick's time on the broker's clock, like the bar times (not this computer's)
         let hour = now.div_euclid(HOUR_MS);
-        if self.sv.state.last_hour == Some(hour) {
+        if self.sv.state.last_hour == Some(hour) || self.retry_at.is_some_and(|t| Instant::now() < t) {
             return Ok(());
         }
-        let first = self.sv.state.last_hour.is_none();
-        self.sv.state.last_hour = Some(hour);
-        self.save();
-        if first && !set.dry_run {
+        let late = now - hour * HOUR_MS;
+        if self.sv.state.last_hour.is_none() && !set.dry_run {
+            self.sv.state.last_hour = Some(hour);
+            self.save();
             self.log("waiting for the next H1 bar");
             return Ok(());
         }
-        self.series = load_series(self.c, &self.symbol, p, hour * HOUR_MS).await?;
+        // put this bar off for a few seconds, or give it up once the entry window has passed
+        let retry = |me: &mut Self, why: &str| {
+            if late < ENTRY_WINDOW_MS {
+                me.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                me.live.lock().unwrap().last_decision = Some(format!("waiting: {why}"));
+            } else {
+                me.retry_at = None;
+                me.sv.state.last_hour = Some(hour);
+                me.decision(&format!("bar {}: skipped ({why})", human::fmt_time((hour - 1) * 3600)));
+            }
+        };
+        let (series, newest) = match load_series(self.c, &self.symbol, p, Some(hour * HOUR_MS)).await {
+            Ok(x) => x,
+            Err(e) => {
+                retry(self, &format!("H1 bars: {e:#}"));
+                return Ok(());
+            }
+        };
+        // the server has no bar for this hour yet: the previous one may not be final
+        if newest < hour * HOUR_MS && late < 2 * 60_000 {
+            retry(self, "H1 bar not final yet");
+            return Ok(());
+        }
+        self.series = series;
         let k = self.series.bars.len() - 1;
         let bar = self.series.bars[k];
         let st = &self.sv.state;
-        let why_not = if st.locked {
+        if late >= ENTRY_WINDOW_MS && st.last_hour != Some(hour) && !set.dry_run {
+            // e.g. the session was down at the bar's open: entering now would not be the strategy
+            self.sv.state.last_hour = Some(hour);
+            self.decision(&format!("bar {}: skipped ({} min into the bar)", human::fmt_time(bar.t / 1000), late / 60_000));
+            return Ok(());
+        }
+        let st = &self.sv.state;
+        let blocked = if st.locked {
             Some("daily loss lock".to_string())
         } else if now < st.pause_until {
             Some("loss cooldown".to_string())
-        } else if set.max_spread > 0.0 && q.ask - q.bid > set.max_spread {
-            Some(format!("spread {:.3} > {}", q.ask - q.bid, set.max_spread))
-        } else if mine.is_some() || st.awaiting_fill.is_some() {
+        } else if mine.is_some() || st.awaiting_fill.is_some() || st.ticket.is_some() {
             Some("trade open".to_string())
         } else {
             None
         };
-        if let Some(w) = why_not {
+        if let Some(w) = blocked {
+            self.retry_at = None;
+            self.sv.state.last_hour = Some(hour);
             self.decision(&format!("bar {}: skipped ({w})", human::fmt_time(bar.t / 1000)));
             return Ok(());
         }
+        if set.max_spread > 0.0 && q.ask - q.bid > set.max_spread {
+            retry(self, &format!("spread {:.3} > {}", q.ask - q.bid, set.max_spread));
+            return Ok(());
+        }
+        self.retry_at = None;
+        self.sv.state.last_hour = Some(hour);
         let sig = self.series.signal(k, p);
+        let before = self.sv.state.one_shot;
         let fire = self.sv.state.one_shot.update(sig);
         self.save();
         let pattern = self.series.pattern(k);
@@ -516,7 +627,13 @@ impl<'a> Runner<'a> {
         };
         self.decision(&format!("bar {} closed {} (ATR {:.3}): {text}", human::fmt_time(bar.t / 1000), bar.c, self.series.atr[k]));
         if let Some(side) = fire {
-            self.place(side, k, q).await?;
+            if !self.place(side, k, q).await? && late < ENTRY_WINDOW_MS {
+                // rejected (requote, off quotes, …): the signal stands, try again shortly
+                self.sv.state.one_shot = before;
+                self.sv.state.last_hour = Some(hour - 1);
+                self.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                self.save();
+            }
         }
         Ok(())
     }
@@ -537,11 +654,12 @@ impl<'a> Runner<'a> {
         true
     }
 
-    async fn place(&mut self, side: i8, k: usize, q: &Quote) -> Result<()> {
+    /// Send the entry. `Ok(false)` = the server refused it (nothing opened, may retry).
+    async fn place(&mut self, side: i8, k: usize, q: &Quote) -> Result<bool> {
         let set = self.sv.settings.clone();
         if set.lots > set.max_lots {
             self.log(&format!("refused: {} lots is above the {} cap", set.lots, set.max_lots));
-            return Ok(());
+            return Ok(true);
         }
         let entry = if side > 0 { q.ask } else { q.bid };
         let mut sl = self.series.initial_sl(k, side, entry, &set.params);
@@ -552,7 +670,7 @@ impl<'a> Runner<'a> {
         let (sym, lots) = (self.symbol.clone(), set.lots);
         if set.dry_run {
             self.log(&format!("DRY RUN: would {} {lots} {} at {entry} SL {sl} (risk {:.3} = {:.2} ATR); no order sent", dir.to_uppercase(), self.symbol, (entry - sl).abs(), (entry - sl).abs() / self.series.atr[k]));
-            return Ok(());
+            return Ok(true);
         }
         self.sv.state.awaiting_fill = Some(q.time_ms);
         self.save();
@@ -567,13 +685,14 @@ impl<'a> Runner<'a> {
                 self.sv.state.awaiting_fill = None;
                 self.save();
                 self.log(&format!("{} rejected: {} {}", dir.to_uppercase(), o.retcode_name, o.comment));
+                return Ok(false);
             }
             Err(e) => {
                 // unknown outcome: keep awaiting_fill so a position that did open is still found
                 self.log(&format!("{} failed: {e:#} — checking positions", dir.to_uppercase()));
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -594,16 +713,21 @@ fn to_bars(c: &[mt5_client::Candle]) -> Vec<Bar> {
     c.iter().map(|c| Bar { t: c.time * 1000, o: c.open, h: c.high, l: c.low, c: c.close }).collect()
 }
 
-/// Closed H1 bars before `before_ms` — about 400 days, so the 30-day EMA has converged.
-async fn load_series(c: &Client, symbol: &str, p: &Params, before_ms: i64) -> Result<Series> {
+/// Closed H1 bars before `before_ms` (broker clock) — about 400 days, so the 30-day EMA has
+/// converged — and the open time of the newest bar the server has. `before_ms = None`: all but
+/// the newest bar (which may still be forming).
+async fn load_series(c: &Client, symbol: &str, p: &Params, before_ms: Option<i64>) -> Result<(Series, i64)> {
+    // bar times are on the broker's clock (UTC+2/+3 at some brokers): ask well past our "now"
     let now = crate::now();
-    let candles = c.candles(symbol, H1, now - 400 * 86400, now + 3600).await?;
-    let cutoff = before_ms.min(now.div_euclid(3600) * 3600 * 1000);
-    let bars: Vec<Bar> = to_bars(&candles).into_iter().filter(|b| b.t < cutoff).collect();
+    let candles = c.candles(symbol, H1, now - 400 * 86400, now + 86400).await?;
+    let all = to_bars(&candles);
+    let newest = all.last().map_or(0, |b| b.t);
+    let cutoff = before_ms.unwrap_or(newest);
+    let bars: Vec<Bar> = all.into_iter().filter(|b| b.t < cutoff).collect();
     if bars.len() < p.warmup() + 1 {
         bail!("only {} H1 bars of history for {symbol}; the strategy needs {}", bars.len(), p.warmup() + 1);
     }
-    Ok(Series::new(bars, p))
+    Ok((Series::new(bars, p), newest))
 }
 
 // ---------------------------------------------------------------- commands
@@ -637,7 +761,7 @@ pub async fn command(cmd: &EaCmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
             }
             let params = Params::default();
             // fail now, not in the background, if the history is too short
-            load_series(c, &sym.name, &params, i64::MAX).await?;
+            load_series(c, &sym.name, &params, None).await?;
             let sv = Saved {
                 settings: Settings { id: id.clone(), strategy: "threecandle".into(), symbol: sym.name.clone(), lots: *lots, max_lots, daily_loss: *daily_loss, max_spread: *max_spread, live: !acct.is_demo, dry_run: *dry_run, params, enabled: true, created: crate::now() },
                 state: std::fs::read_to_string(host.file(&id)).ok().and_then(|s| serde_json::from_str::<Saved>(&s).ok()).map(|o| RunState { last_hour: None, ..o.state }).unwrap_or_default(),

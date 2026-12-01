@@ -48,7 +48,7 @@ mt5 buy XAUUSD 0.01 --sl 3600 --tp 3800
 mt5 sell XAUUSD 0.01 --sl-points 500 --tp-points 1000      # SL/TP as a distance from entry
 mt5 buy-limit XAUUSD 0.01 3600 --sl 3580 --tp 3650          # also sell-limit, buy-stop, sell-stop
 mt5 positions | mt5 position <ticket> | mt5 orders
-mt5 modify <ticket> --sl 3650 --tp 3720
+mt5 modify <ticket> --sl 3650 --tp 3720   # a level left out stays as it is; 0 removes it
 mt5 close <ticket> [--lots 0.01]
 mt5 close --all                  # or combine: --symbol XAUUSD --side buy --profit / --loss
 mt5 cancel <ticket> | mt5 cancel --all [--symbol XAUUSD]

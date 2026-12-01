@@ -65,7 +65,7 @@ pub fn rsi(x: &[f64], n: usize) -> Vec<f64> {
     }
     g /= n as f64;
     l /= n as f64;
-    let val = |g: f64, l: f64| if l == 0.0 { 100.0 } else { 100.0 - 100.0 / (1.0 + g / l) };
+    let val = |g: f64, l: f64| if l == 0.0 { if g == 0.0 { 50.0 } else { 100.0 } } else { 100.0 - 100.0 / (1.0 + g / l) };
     out[n] = val(g, l);
     for i in n + 1..x.len() {
         let d = x[i] - x[i - 1];

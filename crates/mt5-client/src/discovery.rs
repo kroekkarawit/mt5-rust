@@ -50,19 +50,25 @@ pub fn load_registry() -> BTreeMap<String, String> {
     registry_path().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
-fn remember(ep: &Endpoint) {
+/// Save `names` → `ep.host`. Only names the caller asked for or confirmed: a page can claim to
+/// serve any server, and the registry is consulted first on every later login.
+fn remember(ep: &Endpoint, names: &[&str]) {
     let Some(path) = registry_path() else { return };
     let mut reg = load_registry();
-    for s in [&ep.trade_server_demo, &ep.trade_server_real] {
+    for s in names {
         if !s.is_empty() {
-            reg.insert(s.clone(), ep.host.clone());
+            reg.insert(s.to_string(), ep.host.clone());
         }
     }
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(s) = serde_json::to_string_pretty(&reg) {
-        let _ = std::fs::write(path, s);
+        // write-then-rename: a CLI and a daemon writing at once must not leave a torn file
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, s).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -170,7 +176,8 @@ pub fn parse_params(host: &str, page: &str) -> Option<Endpoint> {
 pub async fn learn(url_or_host: &str) -> Result<Endpoint> {
     let host = host_from_input(url_or_host).ok_or_else(|| Error::Other(format!("not a host or URL: {url_or_host}")))?;
     let ep = inspect_host(&host).await?;
-    remember(&ep);
+    // the user pointed at this host themselves: trust what it says it serves
+    remember(&ep, &[&ep.trade_server_demo, &ep.trade_server_real]);
     Ok(ep)
 }
 
@@ -183,11 +190,10 @@ pub async fn resolve_server(server: &str) -> Result<Endpoint> {
     for host in candidates(server) {
         match inspect_host(&host).await {
             Ok(ep) if ep.trade_server_demo.eq_ignore_ascii_case(server) || ep.trade_server_real.eq_ignore_ascii_case(server) => {
-                remember(&ep);
+                remember(&ep, &[server]);
                 return Ok(ep);
             }
             Ok(ep) => {
-                remember(&ep); // a real terminal for another server name: still worth keeping
                 tried.push(format!("{host} (serves {})", ep.trade_server_real));
             }
             Err(e) => tried.push(format!("{host} ({})", short(&e))),

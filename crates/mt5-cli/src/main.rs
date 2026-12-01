@@ -149,13 +149,13 @@ pub enum Cmd {
     Positions,
     /// One open position
     Position { ticket: i64 },
-    /// Change SL/TP of a position (0 removes)
+    /// Change SL/TP of a position (0 removes a level; one left out stays as it is)
     Modify {
         ticket: i64,
-        #[arg(long, default_value_t = 0.0)]
-        sl: f64,
-        #[arg(long, default_value_t = 0.0)]
-        tp: f64,
+        #[arg(long)]
+        sl: Option<f64>,
+        #[arg(long)]
+        tp: Option<f64>,
     },
     /// Close one position, or many: --all, --symbol, --side buy|sell, --profit, --loss (combinable)
     Close {
@@ -438,7 +438,8 @@ fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
 }
 
-#[tokio::main]
+// two workers: the daemon and the TUI are mostly idle; one per core only adds wakeups and RAM
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let pre: Vec<String> = std::env::args().collect();
     let is_daemon = pre.windows(2).any(|w| w[0] == "daemon" && w[1] == "run");
@@ -641,7 +642,8 @@ pub async fn exec(cmd: &Cmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
         Cmd::Ea { action } => return ea::command(action, ctx, out).await,
         Cmd::Account => out.emit(&serde_json::to_value(c.account().await?)?).await?,
         Cmd::Summary => {
-            let a = c.account().await?;
+            // the TUI asks every second: balance from the cache unless a deal happened (30 s max)
+            let a = c.account_recent(Duration::from_secs(30)).await?;
             let (pos, orders) = c.positions_and_orders().await?;
             let floating: f64 = pos.iter().map(|x| x.profit).sum();
             out.emit(&json!({ "account": a, "equity": cents(a.balance + a.credit + floating), "floating_profit": cents(floating), "positions": pos, "orders": orders })).await?;

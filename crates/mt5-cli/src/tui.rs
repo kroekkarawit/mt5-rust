@@ -107,7 +107,7 @@ struct WatchItem {
 }
 
 enum Msg {
-    Spec { name: String, digits: u32, min: f64, step: f64 },
+    Spec { name: String, digits: u32, min: f64, step: f64, max: f64 },
     Watch(Vec<(String, u32)>),
     Bars { sym: String, tf: usize, bars: Vec<Bar>, older: bool },
     Summary(Value),
@@ -121,6 +121,12 @@ enum Msg {
     StreamEnded(u64),
     /// recent log lines of the EA shown in the EA tab
     EaLog(String),
+    /// a stream of this generation is open
+    StreamOpened(u64, tokio::task::JoinHandle<()>),
+    /// a page of older bars could not be loaded (allow another try)
+    OlderFailed(String),
+    /// a summary poll finished without data
+    SummaryFailed(String),
 }
 
 struct App {
@@ -173,6 +179,15 @@ struct App {
     history: Vec<Value>,
     tab: usize,
     ea_log: String,
+    lot_max: f64,
+    /// lots go back to the minimum once the next symbol's spec arrives (2 lots of EURUSD must
+    /// not become 2 lots of gold)
+    reset_lots: bool,
+    /// trade requests sent and not answered yet: no second order on top of an unanswered one
+    inflight: usize,
+    summary_busy: bool,
+    /// the last frame was the "terminal too small" notice: dialogs are not visible
+    too_small: std::cell::Cell<bool>,
     bottom_state: TableState,
     focus: Focus,
     status: Option<(String, bool, Instant)>,
@@ -288,6 +303,7 @@ impl App {
                         name: v.pointer("/symbol/name").and_then(Value::as_str).unwrap_or(&name).to_string(),
                         digits: v.pointer("/symbol/digits").and_then(Value::as_u64).unwrap_or(2) as u32,
                         min: v.pointer("/spec/volume_min").and_then(Value::as_f64).unwrap_or(0.01),
+                        max: v.pointer("/spec/volume_max").and_then(Value::as_f64).filter(|x| *x > 0.0).unwrap_or(f64::INFINITY),
                         step: v.pointer("/spec/volume_step").and_then(Value::as_f64).unwrap_or(0.01),
                     }
                 }
@@ -337,13 +353,14 @@ impl App {
         }
         self.loading_older = true;
         let first = self.bars[0].t;
-        let span = TF_SECS[self.tf].max(86400) * LOAD as i64;
+        // about one page of bars (weekends make it fewer; the next scroll asks again)
+        let span = (TF_SECS[self.tf].max(60) * LOAD as i64 * 3 / 2).max(3 * 86400);
         let (c, sym, tf) = (self.creds.clone(), self.symbol.clone(), self.tf);
         spawn(&self.tx, async move {
             let (from, to) = ((first - span).to_string(), (first - 1).to_string());
             match daemon::run_json(&c, args(&["bars", &sym, "--tf", TFS[tf], "--from", &from, "--to", &to]), false).await {
                 Ok((v, _)) => Msg::Bars { sym, tf, bars: bars_from(&v.into_iter().next().unwrap_or_default()), older: true },
-                Err(e) => Msg::Err(format!("older bars: {e}")),
+                Err(e) => Msg::OlderFailed(format!("{e}")),
             }
         });
     }
@@ -353,7 +370,8 @@ impl App {
         spawn(&self.tx, async move {
             match daemon::run_json(&c, args(&["ea", "list"]), false).await {
                 Ok((v, 0)) => Msg::Eas(v.into_iter().next().and_then(|x| x.as_array().cloned()).unwrap_or_default()),
-                _ => Msg::Eas(vec![]),
+                Ok(_) => Msg::Eas(vec![]),
+                Err(e) => Msg::Err(format!("EA list: {e}")), // keep the last list on a hiccup
             }
         });
     }
@@ -382,12 +400,16 @@ impl App {
         self.eas.iter().filter_map(|e| e.pointer("/state/ticket").and_then(Value::as_i64)).collect()
     }
 
-    fn refresh_summary(&self) {
+    fn refresh_summary(&mut self) {
+        if self.summary_busy {
+            return; // the last poll has not come back: do not stack them up
+        }
+        self.summary_busy = true;
         let c = self.creds.clone();
         spawn(&self.tx, async move {
             match daemon::run_json(&c, args(&["summary"]), false).await {
                 Ok((v, _)) => Msg::Summary(v.into_iter().next().unwrap_or_default()),
-                Err(e) => Msg::Err(format!("summary: {e}")),
+                Err(e) => Msg::SummaryFailed(format!("{e}")),
             }
         });
     }
@@ -424,7 +446,7 @@ impl App {
         });
     }
 
-    async fn restart_stream(&mut self) {
+    fn restart_stream(&mut self) {
         if let Some(h) = self.stream.take() {
             h.abort();
         }
@@ -444,24 +466,33 @@ impl App {
             // the stream task finished (or failed to open): reconnect
             let _ = tx.send(Msg::StreamEnded(gen));
         });
-        let open = tokio::time::timeout(Duration::from_secs(10), daemon::open_stream(&self.creds, argv, tx2)).await;
-        match open {
-            Ok(Ok(h)) => self.stream = Some(h),
-            Ok(Err(e)) => self.info(format!("tick stream: {e}; retrying"), true),
-            Err(_) => self.info("tick stream: session not answering; retrying", true),
-        }
+        // opened off the UI loop: a session that is slow to answer must not freeze the screen
+        let (c, tx) = (self.creds.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let m = match tokio::time::timeout(Duration::from_secs(10), daemon::open_stream(&c, argv, tx2)).await {
+                Ok(Ok(h)) => Msg::StreamOpened(gen, h),
+                Ok(Err(e)) => Msg::Err(format!("tick stream: {e}; retrying")),
+                Err(_) => Msg::Err("tick stream: session not answering; retrying".into()),
+            };
+            let _ = tx.send(m);
+        });
+        // counts as open until it reports otherwise (StreamEnded), so the timer does not pile up opens
+        self.stream = Some(tokio::spawn(async {}));
     }
 
     /// Reopen the stream after it dropped, and reload what was missed meanwhile.
-    async fn reconnect(&mut self) {
+    fn reconnect(&mut self) {
         self.reconnecting = true;
-        self.restart_stream().await;
+        self.restart_stream();
         self.load_bars_keep_view();
         self.refresh_summary();
         self.refresh_eas();
     }
 
     fn switch_symbol(&mut self, name: String) {
+        if name != self.symbol {
+            self.reset_lots = true;
+        }
         self.symbol = name.clone();
         self.load_symbol(&name);
         self.load_bars();
@@ -470,6 +501,10 @@ impl App {
     // ------------------------------------------------------------- trading
 
     fn trade(&mut self, argv: Vec<String>, desc: String, always_confirm: bool) {
+        if self.inflight > 0 {
+            self.info("the previous order has not been answered yet", true);
+            return;
+        }
         let demo = self.is_demo();
         if !demo && !self.live {
             self.info("REAL account: trading is off. Restart with `mt5 tui --live` to allow it", true);
@@ -483,6 +518,11 @@ impl App {
     }
 
     fn exec_trade(&mut self, argv: Vec<String>, desc: String) {
+        if self.inflight > 0 {
+            self.info("the previous order has not been answered yet", true);
+            return;
+        }
+        self.inflight += 1;
         self.info(format!("{desc} …"), false);
         let (c, live) = (self.creds.clone(), self.live);
         spawn(&self.tx, async move {
@@ -501,7 +541,8 @@ impl App {
                         None => verify(&c, &argv, &desc, &v).await,
                     }
                 }
-                Err(e) => (format!("✗ {desc}: {e}"), false),
+                // the request may have reached the server before the session went away
+                Err(e) => (format!("⚠ {desc}: no answer ({e}) — the order may have gone through; check Positions before retrying"), false),
             };
             Msg::Done(text, ok)
         });
@@ -554,19 +595,22 @@ impl App {
 
     async fn apply(&mut self, m: Msg) {
         match m {
-            Msg::Spec { name, digits, min, step } => {
+            Msg::Spec { name, digits, min, step, max } => {
                 if name.eq_ignore_ascii_case(&self.symbol) || name.to_ascii_uppercase().starts_with(&self.symbol.to_ascii_uppercase()) {
                     let changed = name != self.symbol;
                     self.symbol = name.clone();
                     self.digits = digits;
                     self.lot_min = min.max(0.0001);
                     self.lot_step = step.max(0.0001);
-                    if self.lots < self.lot_min {
+                    self.lot_max = max.max(self.lot_min);
+                    if std::mem::take(&mut self.reset_lots) {
                         self.lots = self.lot_min;
                     }
+                    // on this symbol's grid and within its limits
+                    self.lots = ((self.lots / self.lot_step).round() * self.lot_step).clamp(self.lot_min, self.lot_max);
                     if !self.watch.iter().any(|w| w.name == name) {
                         self.watch.insert(0, WatchItem { name, digits, bid: 0.0, ask: 0.0, up: None });
-                        self.restart_stream().await;
+                        self.restart_stream();
                     }
                     if changed {
                         self.load_bars();
@@ -579,7 +623,7 @@ impl App {
                         self.watch.push(WatchItem { name, digits, bid: 0.0, ask: 0.0, up: None });
                     }
                 }
-                self.restart_stream().await;
+                self.restart_stream();
             }
             Msg::Bars { sym, tf, bars, older } => {
                 if sym != self.symbol || tf != self.tf {
@@ -597,19 +641,55 @@ impl App {
                 } else if self.bars.is_empty() {
                     self.bars = bars;
                 } else {
+                    // in time order: also fills a gap behind bars the ticks already started
+                    let newest = self.bars.last().map_or(0, |x| x.t);
                     for b in bars {
-                        match self.bars.iter().rposition(|x| x.t == b.t) {
-                            Some(i) => self.bars[i] = b,
-                            None if b.t > self.bars.last().map_or(0, |x| x.t) => self.bars.push(b),
-                            None => {}
+                        match self.bars.binary_search_by_key(&b.t, |x| x.t) {
+                            Ok(i) => self.bars[i] = b,
+                            Err(i) => {
+                                self.bars.insert(i, b);
+                                if b.t > newest && self.scroll > 0 {
+                                    self.scroll += 1; // looking back in time: keep the view still
+                                }
+                            }
                         }
                     }
                 }
             }
-            Msg::Summary(v) => self.summary = Some(v),
+            Msg::Summary(v) => {
+                self.summary_busy = false;
+                // keep the highlight on the same ticket when rows come and go
+                let key = |l: &[Value], i: Option<usize>| i.and_then(|i| l.get(i)).and_then(|x| x["ticket"].as_i64());
+                let list = |s: &Option<Value>, k: &str| s.as_ref().and_then(|s| s.get(k)).and_then(Value::as_array).cloned().unwrap_or_default();
+                let field = if self.tab == 0 { "positions" } else { "orders" };
+                let before = if self.tab <= 1 { key(&list(&self.summary, field), self.bottom_state.selected()) } else { None };
+                self.summary = Some(v);
+                if let Some(t) = before {
+                    let now = list(&self.summary, field);
+                    self.bottom_state.select(now.iter().position(|x| x["ticket"].as_i64() == Some(t)).or(if now.is_empty() { None } else { Some(0) }));
+                }
+            }
             Msg::Eas(v) => self.eas = v,
             Msg::EaLog(l) => self.ea_log = l,
             Msg::History(h) => self.history = h,
+            Msg::StreamOpened(gen, h) => {
+                if gen == self.stream_gen {
+                    self.stream = Some(h);
+                } else {
+                    h.abort(); // superseded while it was opening
+                }
+            }
+            Msg::OlderFailed(e) => {
+                self.loading_older = false;
+                self.info(format!("older bars: {e}"), true);
+            }
+            Msg::SummaryFailed(e) => {
+                self.summary_busy = false;
+                // do not bury a trade result under poll errors
+                if self.status.as_ref().is_none_or(|(_, err, at)| !*err || at.elapsed() > Duration::from_secs(30)) {
+                    self.info(format!("summary: {e}"), true);
+                }
+            }
             Msg::StreamEnded(gen) => {
                 if gen == self.stream_gen {
                     self.stream = None;
@@ -650,11 +730,15 @@ impl App {
                             last.c = bid;
                         } else if bucket > last.t {
                             self.bars.push(Bar { t: bucket, o: bid, h: bid, l: bid, c: bid });
+                            if self.scroll > 0 {
+                                self.scroll += 1;
+                            }
                         }
                     }
                 }
             }
             Msg::Done(text, ok) => {
+                self.inflight = self.inflight.saturating_sub(1);
                 self.info(text, !ok);
                 self.refresh_summary();
             }
@@ -747,6 +831,7 @@ impl App {
         self.edit = Some(Edit {
             ticket: p["ticket"].as_i64().unwrap_or(0),
             symbol: p["symbol"].as_str().unwrap_or("").into(),
+            digits: d,
             side: p["side"].as_str().unwrap_or("").into(),
             open: p["price_open"].as_f64().unwrap_or(0.0),
             field: 0,
@@ -758,7 +843,7 @@ impl App {
 
     fn edit_key(&mut self, code: KeyCode) {
         let Some(mut e) = self.edit.take() else { return };
-        let digits = self.digits;
+        let digits = e.digits;
         match code {
             KeyCode::Esc => {
                 self.info("cancelled", false);
@@ -770,12 +855,16 @@ impl App {
                 if e.field == 0 { e.sl.pop() } else { e.tp.pop() };
             }
             KeyCode::Delete => {
+                e.touched[e.field] = true;
                 if e.field == 0 { e.sl.clear() } else { e.tp.clear() };
             }
             KeyCode::Char('p') => {
-                // the point locked with the crosshair
-                if let Some((_, px)) = self.ruler_b.or(self.ruler_a) {
+                // the point locked with the crosshair: a price of the chart's symbol
+                if e.symbol != self.symbol {
+                    self.info(format!("the chart shows {}, not {}: p is off", self.symbol, e.symbol), true);
+                } else if let Some((_, px)) = self.ruler_b.or(self.ruler_a) {
                     let v = fmt_px(px, digits);
+                    e.touched[e.field] = true;
                     if e.field == 0 { e.sl = v } else { e.tp = v };
                 }
             }
@@ -793,9 +882,23 @@ impl App {
                 let parse = |t: &str| if t.is_empty() { Some(0.0) } else { t.parse::<f64>().ok() };
                 match (parse(&e.sl), parse(&e.tp)) {
                     (Some(sl), Some(tp)) => {
-                        let (t, sl_s, tp_s) = (e.ticket.to_string(), sl.to_string(), tp.to_string());
-                        let desc = format!("MODIFY #{} SL {} TP {}", e.ticket, if sl > 0.0 { e.sl.as_str() } else { "none" }, if tp > 0.0 { e.tp.as_str() } else { "none" });
-                        self.exec_trade(args(&["modify", &t, "--sl", &sl_s, "--tp", &tp_s]), desc);
+                        // only what was edited: the other level stays as the server has it (an EA
+                        // may have trailed the SL since this box opened)
+                        if !e.touched[0] && !e.touched[1] {
+                            self.info("nothing changed", false);
+                            return;
+                        }
+                        let mut argv = args(&["modify", &e.ticket.to_string()]);
+                        let mut desc = format!("MODIFY #{}", e.ticket);
+                        if e.touched[0] {
+                            argv.extend(args(&["--sl", &sl.to_string()]));
+                            desc.push_str(&format!(" SL {}", if sl > 0.0 { e.sl.as_str() } else { "none" }));
+                        }
+                        if e.touched[1] {
+                            argv.extend(args(&["--tp", &tp.to_string()]));
+                            desc.push_str(&format!(" TP {}", if tp > 0.0 { e.tp.as_str() } else { "none" }));
+                        }
+                        self.exec_trade(argv, desc);
                         return;
                     }
                     _ => self.info("not a price", true),
@@ -819,6 +922,13 @@ impl App {
             self.edit_key(code);
             return;
         }
+        if self.too_small.get() && code != KeyCode::Char('q') {
+            // dialogs are not drawn at this size: do not let keys act on what cannot be seen
+            self.ticket = None;
+            self.confirm = None;
+            self.edit = None;
+            return;
+        }
         if code == KeyCode::Esc && self.ticket.is_none() && self.confirm.is_none() && self.accts.is_none() && self.clear_ruler() {
             return;
         }
@@ -826,7 +936,7 @@ impl App {
             let step = |t: &str, d: f64, me: &Self| {
                 let v = t.parse::<f64>().unwrap_or(me.lots);
                 let n = ((v + d * me.lot_step) / me.lot_step).round().max(1.0) * me.lot_step;
-                me.fmt_lots(n.max(me.lot_min))
+                me.fmt_lots(n.clamp(me.lot_min, me.lot_max))
             };
             match code {
                 KeyCode::Esc | KeyCode::Char('q') => {
@@ -835,6 +945,15 @@ impl App {
                 }
                 KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
                     match text.parse::<f64>() {
+                        Ok(v) if v > self.lot_max + 1e-9 => {
+                            self.info(format!("{} lots is above this symbol's maximum {}", text, self.fmt_lots(self.lot_max)), true);
+                            self.ticket = Some((side, text));
+                        }
+                        Ok(v) if v >= self.lot_min - 1e-9 && ((v / self.lot_step).round() * self.lot_step - v).abs() > 1e-9 => {
+                            // never send a different size than the one on screen
+                            self.info(format!("lots move in steps of {}", self.fmt_lots(self.lot_step)), true);
+                            self.ticket = Some((side, step(&text, 0.0, self)));
+                        }
                         Ok(v) if v >= self.lot_min - 1e-9 => {
                             let v = (v / self.lot_step).round() * self.lot_step;
                             self.lots = v;
@@ -902,7 +1021,7 @@ impl App {
             return;
         }
         match code {
-            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Char('q') => self.quit = true, // not Esc: one Esc too many after a dialog must not quit
             KeyCode::Tab => {
                 self.focus = match self.focus {
                     Focus::Chart => Focus::Watch,
@@ -965,8 +1084,8 @@ impl App {
                 self.refresh_history();
                 self.load_bars();
             }
-            KeyCode::Char('[') => self.lots = ((self.lots - self.lot_step) / self.lot_step).round().max(1.0) * self.lot_step,
-            KeyCode::Char(']') => self.lots = ((self.lots + self.lot_step) / self.lot_step).round() * self.lot_step,
+            KeyCode::Char('[') => self.lots = (((self.lots - self.lot_step) / self.lot_step).round() * self.lot_step).clamp(self.lot_min, self.lot_max),
+            KeyCode::Char(']') => self.lots = (((self.lots + self.lot_step) / self.lot_step).round() * self.lot_step).clamp(self.lot_min, self.lot_max),
             KeyCode::Char('b') | KeyCode::Char('s') => {
                 if !self.is_demo() && !self.live {
                     self.info("REAL account: trading is off. Restart with `mt5 --live` to allow it", true);
@@ -975,7 +1094,19 @@ impl App {
                 }
             }
             KeyCode::Char('c') => {
-                let sel = self.bottom_state.selected().unwrap_or(0);
+                let rows = match self.tab {
+                    0 => self.positions().len(),
+                    1 => self.orders().len(),
+                    _ => 0,
+                };
+                // the row must be on screen as selected (focus on the list), or be the only one
+                let sel = if self.focus == Focus::Bottom { self.bottom_state.selected() } else if rows == 1 { Some(0) } else { None };
+                let Some(sel) = sel else {
+                    if rows > 1 {
+                        self.info("several rows: Tab to the list, pick one with ↑↓, then c", true);
+                    }
+                    return;
+                };
                 match self.tab {
                     0 => {
                         if let Some(p) = self.positions().get(sel) {
@@ -1115,6 +1246,11 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
         history: vec![],
         tab: 0,
         ea_log: String::new(),
+        lot_max: f64::INFINITY,
+        reset_lots: false,
+        inflight: 0,
+        summary_busy: false,
+        too_small: std::cell::Cell::new(false),
         bottom_state: TableState::default().with_selected(Some(0)),
         focus: Focus::Chart,
         status: None,
@@ -1159,19 +1295,51 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
     let mut events = EventStream::new();
     let mut every_sec = tokio::time::interval(Duration::from_secs(1));
+    // after a stall (sleep, a slow call) skip missed seconds instead of running them in a burst
+    every_sec.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut n: u64 = 0;
+    // Draw only when something changed: keys at once, everything else (ticks of every watched
+    // symbol, mouse moves, replies) at most every FRAME. An idle screen does not redraw at all.
+    const FRAME: Duration = Duration::from_millis(50);
+    let (mut dirty, mut urgent) = (true, true);
+    let mut last_draw = tokio::time::Instant::now();
     let res: Result<()> = async {
         while !app.quit {
-            term.draw(|f| ui(f, &mut app))?;
+            if dirty && (urgent || last_draw.elapsed() >= FRAME) {
+                term.draw(|f| ui(f, &mut app))?;
+                (dirty, urgent) = (false, false);
+                last_draw = tokio::time::Instant::now();
+            }
+            let next_frame = async {
+                if dirty {
+                    tokio::time::sleep_until(last_draw + FRAME).await
+                } else {
+                    std::future::pending().await
+                }
+            };
             tokio::select! {
-                ev = events.next() => match ev {
-                    Some(Ok(TermEvent::Key(k))) if k.kind == KeyEventKind::Press => app.key(k.code, k.modifiers),
-                    Some(Ok(TermEvent::Mouse(m))) => app.mouse(m.kind, m.column, m.row),
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => return Err(e.into()),
-                    None => break,
-                },
-                Some(m) = rx.recv() => app.apply(m).await,
+                ev = events.next() => {
+                    dirty = true;
+                    match ev {
+                        Some(Ok(TermEvent::Key(k))) if k.kind == KeyEventKind::Press => {
+                            urgent = true;
+                            app.key(k.code, k.modifiers);
+                        }
+                        Some(Ok(TermEvent::Mouse(m))) => {
+                            urgent = !matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_));
+                            app.mouse(m.kind, m.column, m.row);
+                        }
+                        Some(Ok(TermEvent::Resize(..))) => urgent = true,
+                        Some(Ok(_)) => {}
+                        Some(Err(e)) => return Err(e.into()),
+                        None => break,
+                    }
+                }
+                Some(m) = rx.recv() => {
+                    dirty = true;
+                    app.apply(m).await;
+                }
+                _ = next_frame => {}
                 _ = every_sec.tick() => {
                     n += 1;
                     app.refresh_summary();
@@ -1182,12 +1350,13 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
                     if n % 30 == 0 { app.refresh_last_bars(); }
                     if n % 60 == 0 && app.tab == 2 { app.refresh_history(); }
                     if n % 10 == 0 { app.save_view(); }
-                    // stream gone (retry every 3 s), or silent for 90 s while it should be
-                    // ticking (a session that died without saying so)
-                    let quiet = app.last_tick.elapsed() > Duration::from_secs(90);
+                    // stream gone (retry every 3 s), or silent for 10 min (a session that died
+                    // without saying so; a closed market is quiet too, so not sooner)
+                    let quiet = app.last_tick.elapsed() > Duration::from_secs(600);
                     if (app.stream.is_none() && n % 3 == 0) || quiet {
-                        app.reconnect().await;
+                        app.reconnect();
                     }
+                    dirty = true; // status messages expire, clocks move
                 }
             }
             // reached the oldest loaded bar: fetch more history
@@ -1413,8 +1582,10 @@ fn ui(f: &mut Frame, app: &mut App) {
     if a.width < 90 || a.height < 24 + osc_need {
         let msg = format!("Terminal too small ({}x{}). Need at least 90x{} — enlarge the window. q to quit", a.width, a.height, 24 + osc_need);
         f.render_widget(Paragraph::new(msg).style(Style::default().fg(Color::Yellow)), a);
+        app.too_small.set(true);
         return;
     }
+    app.too_small.set(false);
     let osc_h = if app.osc == Osc::None { 0 } else { 9 };
     let [header, body, bottom, footer] = Layout::vertical([Constraint::Length(1), Constraint::Min(8), Constraint::Length(9), Constraint::Length(1)]).areas(f.area());
     let [left, right] = Layout::horizontal([Constraint::Length(30), Constraint::Min(20)]).areas(body);
@@ -1650,6 +1821,7 @@ fn overlays(app: &App) -> Vec<(String, Vec<f64>, Color)> {
 struct Edit {
     ticket: i64,
     symbol: String,
+    digits: u32,
     side: String,
     open: f64,
     field: usize, // 0 = SL, 1 = TP
@@ -1971,21 +2143,35 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
     // time axis
     let ty = plot.y + plot.height;
     let daily = app.tf >= 6;
-    let mut x = 0u16;
-    while x + 16 < plot.width {
-        let i = (x / per) as usize;
-        if let Some(b) = vis.get(i) {
-            let s = human::fmt_time(b.t);
-            let label = if daily { s[..10].to_string() } else { s[5..].to_string() };
-            buf.set_string(plot.x + x, ty, format!("┊{label}"), Style::default().fg(DIM));
+    // time of column i: a visible bar's, or past the newest bar (the empty margin on the right)
+    // counted forward in bars, as TradingView does
+    let step = TF_SECS[app.tf];
+    let time_at = |i: usize| -> Option<i64> {
+        match vis.get(i) {
+            Some(b) => Some(b.t),
+            None => vis.last().filter(|_| step > 0 && step < 7 * 86400).map(|b| b.t + (i + 1 - vis.len()) as i64 * step),
         }
-        x += 18;
+    };
+    // "┊MM-DD HH:MM" is 12 columns: spread the labels evenly from the left edge to the price
+    // axis (about one per 18 columns), so the last one sits at the right end, not short of it
+    const LW: u16 = 12;
+    if plot.width >= LW {
+        let room = plot.width - LW;
+        let gaps = (room / 18).max(1);
+        for k in 0..=gaps {
+            let x = room * k / gaps;
+            if let Some(t) = time_at((x / per) as usize).filter(|t| *t > 0) {
+                let s = human::fmt_time(t);
+                let label = if daily { s.get(..10) } else { s.get(5..) }.unwrap_or(&s).to_string();
+                buf.set_string(plot.x + x, ty, format!("┊{label}"), Style::default().fg(DIM));
+            }
+        }
     }
     if let Some((cx, _)) = app.cross.filter(|_| app.cross_on).filter(|&(x, y)| x >= plot.x && x < axis_x && y >= plot.y && y < plot.y + plot.height) {
         let i = ((cx - plot.x) / per) as usize;
         if let Some(b) = vis.get(i) {
             let s = human::fmt_time(b.t);
-            let label = if daily { s[..10].to_string() } else { s[5..16].to_string() };
+            let label = if daily { s.get(..10) } else { s.get(5..16) }.unwrap_or(&s).to_string();
             let x = (plot.x + i as u16 * per).min((axis_x).saturating_sub(label.len() as u16 + 2));
             buf.set_string(x, ty, format!(" {label} "), Style::default().fg(Color::Black).bg(Color::Gray));
         }
@@ -2374,17 +2560,17 @@ async fn verify(c: &Creds, argv: &[String], desc: &str, v: &Value) -> (String, b
         }
         Some("modify") => {
             let t = argv.get(1).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
-            let (sl, tp) = (flag("--sl").unwrap_or(0.0), flag("--tp").unwrap_or(0.0));
+            let (sl, tp) = (flag("--sl"), flag("--tp")); // None = left as it was
             match positions().await.and_then(|l| l.into_iter().find(|p| p["ticket"].as_i64() == Some(t))) {
                 Some(p) => {
                     let d = p["digits"].as_u64().unwrap_or(3) as i32;
                     let tol = 0.5 * 10f64.powi(-d);
                     let (ssl, stp) = (p["sl"].as_f64().unwrap_or(0.0), p["tp"].as_f64().unwrap_or(0.0));
                     let mut bad = vec![];
-                    if (ssl - sl).abs() > tol {
+                    if let Some(sl) = sl.filter(|sl| (ssl - sl).abs() > tol) {
                         bad.push(format!("SL is {ssl} on the server, asked {sl}"));
                     }
-                    if (stp - tp).abs() > tol {
+                    if let Some(tp) = tp.filter(|tp| (stp - tp).abs() > tol) {
                         bad.push(format!("TP is {stp} on the server, asked {tp}"));
                     }
                     if bad.is_empty() {
@@ -2402,7 +2588,7 @@ async fn verify(c: &Creds, argv: &[String], desc: &str, v: &Value) -> (String, b
             match positions().await {
                 Some(l) if l.iter().any(|p| p["ticket"].as_i64() == Some(t)) => (format!("⚠ {desc}: accepted @ {px} but #{t} is still open"), false),
                 Some(_) => (format!("✓ {desc} closed @ {px}"), true),
-                None => (format!("✓ {desc} closed @ {px} — could not re-read positions"), true),
+                None => (format!("⚠ {desc} accepted @ {px} — could not re-read positions to confirm"), false),
             }
         }
         _ => {

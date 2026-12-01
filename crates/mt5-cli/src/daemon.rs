@@ -48,6 +48,21 @@ fn sock_path(c: &Creds) -> PathBuf {
     run_dir().join(format!("{}.sock", key(&c.server, c.login)))
 }
 
+fn lock_path_of(sock: &std::path::Path) -> PathBuf {
+    sock.with_extension("lock")
+}
+
+/// Hold `<key>.lock` for the life of the daemon: the one way to know a session owns this account
+/// (two daemons would both resume the account's EAs and trade twice).
+fn take_lock(sock: &std::path::Path) -> Result<Option<std::fs::File>> {
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(lock_path_of(sock))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 fn log_path(c: &Creds) -> PathBuf {
     run_dir().join(format!("{}.log", key(&c.server, c.login)))
 }
@@ -189,6 +204,10 @@ async fn ask(c: &Creds, op: &str) -> Option<Value> {
 async fn start_background(c: &Creds) -> Result<()> {
     let pw = c.password.as_deref().with_context(|| format!("no session running for {} and no MT5_PASSWORD to start one", key(&c.server, c.login)))?;
     ensure_run_dir()?;
+    // keep one old log; a daemon that runs for weeks must not grow it without bound
+    if std::fs::metadata(log_path(c)).is_ok_and(|m| m.len() > 5 << 20) {
+        let _ = std::fs::rename(log_path(c), log_path(c).with_extension("log.1"));
+    }
     let log = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(log_path(c))?;
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
     cmd.args(["daemon", "run"])
@@ -197,6 +216,8 @@ async fn start_background(c: &Creds) -> Result<()> {
         .env("MT5_PASSWORD", pw) // env, not argv: not visible in `ps`
         .env_remove("MT5_ALLOW_LIVE")
         .env_remove("MT5_NO_DAEMON")
+        .env_remove("MT5_ACCOUNT") // would make the child load another saved account over these
+        .current_dir("/") // no project .env, and do not pin the caller's volume
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(log)
@@ -210,6 +231,10 @@ async fn start_background(c: &Creds) -> Result<()> {
         }
         if let Some(status) = child.try_wait()? {
             let tail = std::fs::read_to_string(log_path(c)).unwrap_or_default();
+            if !status.success() && tail.lines().rev().take(8).any(|l| l.contains("already running for")) {
+                // another command's daemon holds the account (ours stepped aside): wait for it
+                continue;
+            }
             let last: Vec<&str> = tail.lines().rev().take(3).collect();
             bail!("background session exited ({status}): {}", last.into_iter().rev().collect::<Vec<_>>().join(" | "));
         }
@@ -227,9 +252,13 @@ pub async fn command(cli: &Cli, action: DaemonCmd) -> Result<i32> {
                 if p.extension().is_some_and(|x| x == "sock") {
                     match status_at(&p).await {
                         Some(v) => all.push(v),
-                        None => {
-                            let _ = std::fs::remove_file(&p); // stale socket
-                        }
+                        // only a socket nobody holds the lock for is stale; a busy daemon is not
+                        None => match take_lock(&p) {
+                            Ok(Some(_lock)) => {
+                                let _ = std::fs::remove_file(&p);
+                            }
+                            _ => all.push(json!({ "socket": p, "running": true, "error": "not answering" })),
+                        },
                     }
                 }
             }
@@ -278,6 +307,7 @@ struct State {
     reconnects: AtomicU32,
     /// Set when the server rejects the password: never retried, so a bad password cannot lock the account.
     fatal: StdMutex<Option<String>>,
+    last_fail: StdMutex<Option<(std::time::Instant, String)>>,
     ea: std::sync::OnceLock<Arc<crate::ea::Host>>,
 }
 
@@ -287,12 +317,19 @@ impl State {
         if let Some(c) = self.client.read().await.as_ref().filter(|c| !c.is_closed()) {
             return Ok(c.clone());
         }
+        if let Some(f) = self.fatal.lock().unwrap().clone() {
+            bail!("{f}");
+        }
+        // a login just failed: answer at once instead of every caller (TUI polls each second)
+        // queueing up for another full login; the watcher keeps retrying with backoff
+        if let Some((at, e)) = self.last_fail.lock().unwrap().as_ref() {
+            if at.elapsed() < Duration::from_secs(4) {
+                bail!("reconnecting to the server ({e})");
+            }
+        }
         let mut slot = self.client.write().await;
         if let Some(c) = slot.as_ref().filter(|c| !c.is_closed()) {
             return Ok(c.clone());
-        }
-        if let Some(f) = self.fatal.lock().unwrap().clone() {
-            bail!("{f}");
         }
         match login_session(&self.creds.server, self.creds.login, &self.password).await {
             Ok(c) => {
@@ -304,9 +341,11 @@ impl State {
                     tracing::info!(host = c.host(), demo = a.as_ref().map(|a| a.is_demo), "logged in");
                 }
                 *slot = Some(c.clone());
+                *self.last_fail.lock().unwrap() = None;
                 Ok(c)
             }
             Err(e) => {
+                *self.last_fail.lock().unwrap() = Some((std::time::Instant::now(), format!("{e:#}")));
                 if matches!(e.downcast_ref::<mt5_client::Error>(), Some(mt5_client::Error::LoginFailed(_))) {
                     let msg = format!("login rejected by the server ({e:#}); not retrying. Fix the password, then `mt5 daemon stop` and run again");
                     *self.fatal.lock().unwrap() = Some(msg);
@@ -317,8 +356,13 @@ impl State {
     }
 
     async fn status(&self) -> Value {
-        let c = self.client.read().await.clone();
+        // never wait behind a login in progress: status must answer at once
+        let (c, logging_in) = match self.client.try_read() {
+            Ok(g) => (g.clone(), false),
+            Err(_) => (None, true),
+        };
         json!({
+            "logging_in": logging_in,
             "running": true,
             "pid": std::process::id(),
             "server": self.creds.server,
@@ -337,11 +381,12 @@ async fn serve(c: Creds) -> Result<i32> {
     let password = c.password.clone().context("MT5_PASSWORD is required to start the session")?;
     ensure_run_dir()?;
     let path = sock_path(&c);
-    if UnixStream::connect(&path).await.is_ok() {
+    // before logging in: concurrent starts must not each log in (or each fail a bad password)
+    let Some(_lock) = take_lock(&path)? else {
         bail!("already running for {} ({})", key(&c.server, c.login), path.display());
-    }
-    let _ = std::fs::remove_file(&path);
-    let st = Arc::new(State { creds: c, password, client: RwLock::new(None), trade_lock: Default::default(), started: now(), reconnects: AtomicU32::new(0), fatal: StdMutex::new(None), ea: Default::default() });
+    };
+    let _ = std::fs::remove_file(&path); // left by a session that died; we hold the lock
+    let st = Arc::new(State { creds: c, password, client: RwLock::new(None), trade_lock: Default::default(), started: now(), reconnects: AtomicU32::new(0), fatal: StdMutex::new(None), last_fail: StdMutex::new(None), ea: Default::default() });
     st.client().await?; // fail fast on a bad login, before anyone can connect
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
@@ -388,7 +433,10 @@ async fn serve(c: Creds) -> Result<i32> {
         tokio::select! {
             a = listener.accept() => match a {
                 Ok((s, _)) => { tokio::spawn(handle(st.clone(), s, stop_tx.clone())); }
-                Err(e) => tracing::warn!("accept: {e}"),
+                Err(e) => {
+                    tracing::warn!("accept: {e}");
+                    tokio::time::sleep(Duration::from_millis(200)).await; // e.g. out of fds: do not spin
+                }
             },
             _ = term.recv() => break,
             _ = int.recv() => break,
@@ -397,7 +445,16 @@ async fn serve(c: Creds) -> Result<i32> {
         }
     }
     watcher.abort();
-    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&path); // no new commands from here on
+    // let an order that is being sent (CLI or EA) finish before the process exits
+    let held = tokio::time::timeout(Duration::from_secs(40), st.trade_lock.lock()).await;
+    if held.is_err() {
+        tracing::warn!("stopping with a trade still in progress");
+    }
+    if let Some(h) = st.ea.get() {
+        h.shutdown(); // while we hold the trade lock: no EA is mid-order
+    }
+    drop(held);
     if let Some(c) = st.client.read().await.clone() {
         c.logout().await;
     }

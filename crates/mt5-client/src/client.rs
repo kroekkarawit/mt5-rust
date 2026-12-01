@@ -126,6 +126,8 @@ pub struct Client {
     device_id: [u8; 16],
     symbols: Arc<RwLock<SymbolCache>>,
     account: RwLock<Option<Account>>,
+    /// when `account` was fetched; cleared by any trade transaction (balance may have moved)
+    account_at: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
     allow_live: std::sync::atomic::AtomicBool,
     /// Every symbol id ticks were asked for. The server replaces its list on each SUBSCRIBE, so the
     /// whole set is sent every time (several streams can share one connection).
@@ -135,13 +137,15 @@ pub struct Client {
     trade: Arc<std::sync::Mutex<TradeState>>,
     /// latest full quote of every subscribed symbol (kept by the background tracker)
     quotes: Arc<std::sync::Mutex<HashMap<u32, Quote>>>,
+    /// one trade in flight at a time: results carry no request id, so they are matched by order
+    trading: tokio::sync::Mutex<()>,
 }
 
 impl Client {
     /// Open `wss://{host}/terminal` and complete the hello handshake.
     pub async fn connect(host: &str) -> Result<Self> {
         let session = Session::open(host, None).await?;
-        Ok(Client { session, device_id: rand::random(), symbols: Default::default(), account: RwLock::new(None), allow_live: false.into(), subscribed: Default::default(), last: Default::default(), trade: Default::default(), quotes: Default::default() })
+        Ok(Client { session, device_id: rand::random(), symbols: Default::default(), account: RwLock::new(None), account_at: Default::default(), allow_live: false.into(), subscribed: Default::default(), last: Default::default(), trade: Default::default(), quotes: Default::default(), trading: Default::default() })
     }
 
     /// Resolve a trade server name (or web-terminal URL) and connect.
@@ -184,7 +188,7 @@ impl Client {
     async fn start_trade_tracking(&self) -> Result<()> {
         let mut rx = self.session.subscribe(); // before the snapshot, so nothing is missed
         let st = self.trade.clone();
-        let (symbols, last, quotes) = (self.symbols.clone(), self.last.clone(), self.quotes.clone());
+        let (symbols, last, quotes, account_at) = (self.symbols.clone(), self.last.clone(), self.quotes.clone(), self.account_at.clone());
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
@@ -210,6 +214,7 @@ impl Client {
                             for t in &list {
                                 s.apply(t);
                             }
+                            *account_at.lock().unwrap() = None; // a deal may have changed the balance
                         }
                         Err(e) => tracing::warn!("undecoded trade transaction: {e}"),
                     },
@@ -236,7 +241,20 @@ impl Client {
         let f = ok(self.session.request(cmd::ACCOUNT, &[], T_SHORT).await?)?;
         let a = records::account(&f.payload)?;
         *self.account.write().unwrap() = Some(a.clone());
+        *self.account_at.lock().unwrap() = Some(std::time::Instant::now());
         Ok(a)
+    }
+
+    /// The account from the cache while it is younger than `max_age` and no trade happened
+    /// since; otherwise from the server. For polling (a request per second costs radio and battery).
+    pub async fn account_recent(&self, max_age: Duration) -> Result<Account> {
+        let fresh = self.account_at.lock().unwrap().is_some_and(|t| t.elapsed() < max_age);
+        if fresh {
+            if let Some(a) = self.cached_account() {
+                return Ok(a);
+            }
+        }
+        self.account().await
     }
 
     pub async fn ping(&self) -> Result<()> {
@@ -278,37 +296,45 @@ impl Client {
 
     // ------------------------------------------------------------ symbols
 
+    /// Every symbol, sorted by name (fetched once per session, then from the cache).
     pub async fn symbols(&self) -> Result<Vec<Symbol>> {
-        {
-            let c = self.symbols.read().unwrap();
-            if !c.by_name.is_empty() {
-                let mut v: Vec<_> = c.by_name.values().cloned().collect();
-                v.sort_by(|a, b| a.name.cmp(&b.name));
-                return Ok(v);
-            }
+        self.load_symbols().await?;
+        let c = self.symbols.read().unwrap();
+        let mut v: Vec<_> = c.by_name.values().cloned().collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(v)
+    }
+
+    /// Fill the symbol cache if it is empty (no copy: hot paths look up by reference).
+    async fn load_symbols(&self) -> Result<()> {
+        if !self.symbols.read().unwrap().by_name.is_empty() {
+            return Ok(());
         }
         let f = ok(self.session.request(cmd::SYMBOLS, &[], T_LONG).await?)?;
         let list = records::symbols(&f.payload)?;
         let mut c = self.symbols.write().unwrap();
-        for s in &list {
-            c.by_name.insert(s.name.clone(), s.clone());
+        for s in list {
             c.by_id.insert(s.id, s.clone());
+            c.by_name.insert(s.name.clone(), s);
         }
-        Ok(list)
+        Ok(())
     }
 
     /// Exact name first, then case-insensitive, then the shortest name that starts with it
-    /// (so `XAUUSD` finds `XAUUSDm` on Exness).
+    /// (so `XAUUSD` finds `XAUUSDm` on Exness; ties go to the alphabetically first).
     pub async fn symbol(&self, name: &str) -> Result<Symbol> {
-        let list = self.symbols().await?;
-        if let Some(s) = list.iter().find(|s| s.name == name) {
+        self.load_symbols().await?;
+        let c = self.symbols.read().unwrap();
+        if let Some(s) = c.by_name.get(name) {
             return Ok(s.clone());
         }
-        if let Some(s) = list.iter().find(|s| s.name.eq_ignore_ascii_case(name)) {
-            return Ok(s.clone());
-        }
-        let up = name.to_ascii_uppercase();
-        list.iter().filter(|s| s.name.to_ascii_uppercase().starts_with(&up)).min_by_key(|s| s.name.len()).cloned().ok_or_else(|| Error::UnknownSymbol(name.into()))
+        let found = c.by_name.values().find(|s| s.name.eq_ignore_ascii_case(name)).or_else(|| {
+            c.by_name
+                .values()
+                .filter(|s| s.name.len() >= name.len() && s.name.as_bytes()[..name.len()].eq_ignore_ascii_case(name.as_bytes()))
+                .min_by(|a, b| a.name.len().cmp(&b.name.len()).then_with(|| a.name.cmp(&b.name)))
+        });
+        found.cloned().ok_or_else(|| Error::UnknownSymbol(name.into()))
     }
 
     pub async fn symbol_spec(&self, name: &str) -> Result<(Symbol, SymbolSpec)> {
@@ -384,7 +410,10 @@ impl Client {
 
     /// Decoded push events (ticks, trade transactions, trade results).
     pub fn events(&self) -> Events {
-        Events { rx: self.session.subscribe(), symbols: self.symbols.clone(), last: self.last.clone(), pending: Default::default() }
+        // seeded from the tracker's prices, then private: a slow reader replaying old frames must
+        // not rewind the shared last-price map that positions are valued with
+        let last = self.last.lock().unwrap().clone();
+        Events { rx: self.session.subscribe(), symbols: self.symbols.clone(), last, pending: Default::default(), closed: self.session.closed_signal(), done: false }
     }
 
     // ------------------------------------------------------------ account state
@@ -403,19 +432,26 @@ impl Client {
             let s = self.trade.lock().unwrap();
             (s.positions.values().cloned().collect(), s.orders.values().cloned().collect())
         };
-        let ccy = self.account.read().unwrap().as_ref().map(|a| a.currency.clone()).unwrap_or_default();
-        // symbols whose ticks we need: each position's, plus a converter when it quotes in another currency
-        let mut want: Vec<String> = vec![];
+        let acct_ccy = self.account.read().unwrap().as_ref().map(|a| a.currency.clone()).unwrap_or_default();
+        // cent accounts (USC) are valued in US cents: convert to USD, then × 100
+        let (ccy, mult) = if acct_ccy.eq_ignore_ascii_case("USC") { ("USD".to_string(), 100.0) } else { (acct_ccy, 1.0) };
         if !pos.is_empty() {
-            self.symbols().await?; // load the symbol cache (ids for tick lookup)
+            self.load_symbols().await?; // ids for tick lookup
         }
-        for p in &pos {
-            want.push(p.symbol.clone());
-            if let Some(q) = quote_currency(&p.symbol).filter(|q| !ccy.is_empty() && *q != ccy) {
-                for pair in [format!("{ccy}{q}"), format!("{q}{ccy}")] {
-                    if let Ok(s) = self.symbol(&pair).await {
-                        want.push(s.name);
-                        break;
+        // conversion symbol per quote currency: (name, true if it quotes as Q/ACCOUNT)
+        let find = |pair: &str, c: &SymbolCache| -> Option<String> {
+            c.by_name.keys().filter(|n| n.starts_with(pair)).min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b))).cloned()
+        };
+        let mut conv_sym: HashMap<String, Option<(String, bool)>> = HashMap::new();
+        let mut want: Vec<String> = vec![];
+        {
+            let c = self.symbols.read().unwrap();
+            for p in &pos {
+                want.push(p.symbol.clone());
+                if let Some(q) = quote_currency(&p.symbol).filter(|q| !ccy.is_empty() && *q != ccy) {
+                    let e = conv_sym.entry(q.clone()).or_insert_with(|| find(&format!("{q}{ccy}"), &c).map(|n| (n, true)).or_else(|| find(&format!("{ccy}{q}"), &c).map(|n| (n, false))));
+                    if let Some((n, _)) = e {
+                        want.push(n.clone());
                     }
                 }
             }
@@ -430,19 +466,9 @@ impl Client {
             let _ = self.subscribe_ticks(&names).await;
             tokio::time::sleep(Duration::from_millis(400)).await; // first ticks
         }
-        let price = |name: &str| -> Option<(f64, f64)> {
-            let id = self.symbols.read().unwrap().by_name.get(name)?.id;
-            self.last.lock().unwrap().get(&id).copied().filter(|(b, a)| *b > 0.0 && *a > 0.0)
-        };
-        let rate = |q: &str| -> Option<f64> {
-            // account-currency value of one unit of `q`
-            let names: Vec<String> = self.symbols.read().unwrap().by_name.keys().cloned().collect();
-            let find = |pair: String| names.iter().filter(|n| n.starts_with(&pair)).min_by_key(|n| n.len()).cloned();
-            if let Some(n) = find(format!("{q}{ccy}")) {
-                return price(&n).map(|(b, _)| b);
-            }
-            find(format!("{ccy}{q}")).and_then(|n| price(&n)).map(|(b, _)| 1.0 / b)
-        };
+        let c = self.symbols.read().unwrap();
+        let last = self.last.lock().unwrap();
+        let price = |name: &str| -> Option<(f64, f64)> { last.get(&c.by_name.get(name)?.id).copied().filter(|(b, a)| *b > 0.0 && *a > 0.0) };
         for p in &mut pos {
             let Some((bid, ask)) = price(&p.symbol) else { continue };
             let buy = p.side == "BUY";
@@ -450,11 +476,15 @@ impl Client {
             let raw = (p.price_current - p.price_open) * if buy { 1.0 } else { -1.0 } * p.volume * p.contract_size;
             let conv = match quote_currency(&p.symbol) {
                 Some(q) if q == ccy => Some(1.0),
-                Some(q) => rate(&q),
+                Some(q) => match conv_sym.get(&q) {
+                    Some(Some((n, true))) => price(n).map(|(b, _)| b),
+                    Some(Some((n, false))) => price(n).map(|(b, _)| 1.0 / b),
+                    _ => None,
+                },
                 None => None,
             };
             if let Some(k) = conv {
-                p.profit = (raw * k * 100.0).round() / 100.0;
+                p.profit = (raw * k * mult * 100.0).round() / 100.0;
             }
         }
         Ok((pos, ord))
@@ -481,25 +511,36 @@ impl Client {
     /// Send a raw request and wait for the final execution report.
     pub async fn send_trade(&self, req: &TradeRequest) -> Result<TradeOutcome> {
         self.guard_live().await?;
+        let _one = self.trading.lock().await;
         let mut rx = self.session.subscribe(); // before sending, so the report cannot be missed
-        let ack = self.session.request(cmd::TRADE, &req.encode(), T_SHORT).await?;
+        let mut closed = self.session.closed_signal();
+        // once the request may be on the wire, a lost answer does not mean "not executed"
+        let unknown = |why: &str| Error::Other(format!("{why}: the order may or may not have executed — check positions before retrying"));
+        let ack = match self.session.request(cmd::TRADE, &req.encode(), T_SHORT).await {
+            Ok(a) => a,
+            Err(Error::Timeout(_)) => return Err(unknown("no answer from the server")),
+            Err(Error::Closed) => return Err(unknown("connection lost while sending")),
+            Err(e) => return Err(e),
+        };
         let code = mt5_proto::buf::Reader::new(&ack.payload).u32(0).unwrap_or(ack.status as u32);
         if ack.status != 0 || code != 0 {
             return Ok(TradeOutcome::from_code(if code != 0 { code } else { ack.status as u32 }));
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
-            let f = tokio::time::timeout_at(deadline, rx.recv()).await.map_err(|_| Error::Timeout("trade result"))?;
+            let f = tokio::select! {
+                r = tokio::time::timeout_at(deadline, rx.recv()) => r.map_err(|_| unknown("accepted, but no execution report within 30 s"))?,
+                _ = closed.wait_for(|c| *c) => return Err(unknown("connection lost after the order was accepted")),
+            };
             match f {
-                Ok(f) if f.cmd == cmd::TRADE_RESULT => {
-                    let r = records::trade_result(&f.payload)?;
-                    if !records::is_progress(r.retcode) {
-                        return Ok(TradeOutcome::from_result(r));
-                    }
-                }
+                Ok(f) if f.cmd == cmd::TRADE_RESULT => match records::trade_result(&f.payload) {
+                    Ok(r) if !records::is_progress(r.retcode) => return Ok(TradeOutcome::from_result(r)),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("undecodable trade result: {e}"),
+                },
                 Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return Err(Error::Closed),
+                Err(broadcast::error::RecvError::Lagged(n)) => tracing::warn!("{n} frames dropped while waiting for a trade result"),
+                Err(broadcast::error::RecvError::Closed) => return Err(unknown("connection lost after the order was accepted")),
             }
         }
     }
@@ -539,10 +580,11 @@ impl Client {
         Ok(last.unwrap())
     }
 
-    /// Change SL/TP of an open position (0 = remove).
-    pub async fn modify_position(&self, ticket: i64, sl: f64, tp: f64) -> Result<TradeOutcome> {
+    /// Change SL/TP of an open position: `Some(0.0)` removes a level, `None` keeps it as it is.
+    pub async fn modify_position(&self, ticket: i64, sl: Option<f64>, tp: Option<f64>) -> Result<TradeOutcome> {
         let (pos, _) = self.positions_and_orders().await?;
         let p = pos.into_iter().find(|p| p.ticket == ticket).ok_or_else(|| Error::Other(format!("no open position {ticket}")))?;
+        let (sl, tp) = (sl.unwrap_or(p.sl), tp.unwrap_or(p.tp));
         let s = self.symbol(&p.symbol).await?;
         let req = TradeRequest { action: action::SLTP, symbol: s.name, digits: s.digits, filling: filling::RETURN, flags: request::FLAGS_DEFAULT, sl, tp, position: ticket as u64, ..Default::default() };
         self.send_trade(&req).await
@@ -595,35 +637,55 @@ pub(crate) fn now_secs() -> i64 {
 pub struct Events {
     rx: broadcast::Receiver<Frame>,
     symbols: Arc<RwLock<SymbolCache>>,
-    last: Arc<std::sync::Mutex<HashMap<u32, (f64, f64)>>>,
+    last: HashMap<u32, (f64, f64)>,
     pending: std::collections::VecDeque<Event>,
+    closed: tokio::sync::watch::Receiver<bool>,
+    done: bool,
 }
 
 impl Events {
+    /// Next frame, or `None` when the connection is gone (after which the caller gets
+    /// [`Event::Disconnected`] once, then `None`).
+    async fn next_frame(&mut self) -> Option<Frame> {
+        loop {
+            if self.done || *self.closed.borrow() {
+                return None;
+            }
+            tokio::select! {
+                r = self.rx.recv() => match r {
+                    Ok(f) => return Some(f),
+                    Err(broadcast::error::RecvError::Lagged(n)) => tracing::warn!("event stream lagged, {n} frames dropped"),
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                },
+                _ = self.closed.changed() => {}
+            }
+        }
+    }
+
     /// Next event; `None` once the connection is gone. Ticks of unknown symbols are skipped.
     pub async fn recv(&mut self) -> Option<Event> {
         loop {
             if let Some(e) = self.pending.pop_front() {
                 return Some(e);
             }
-            let f = match self.rx.recv().await {
-                Ok(f) => f,
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!("event stream lagged, {n} frames dropped");
-                    continue;
-                }
-                Err(broadcast::error::RecvError::Closed) => return None,
+            if self.done {
+                return None;
+            }
+            let Some(f) = self.next_frame().await else {
+                self.done = true;
+                return Some(Event::Disconnected);
             };
-            self.pending.extend(self.decode(&f));
+            let v = self.decode(&f);
+            self.pending.extend(v);
         }
     }
 
     /// All events carried by one frame (a tick frame can hold many ticks).
-    pub fn decode(&self, f: &Frame) -> Vec<Event> {
+    pub fn decode(&mut self, f: &Frame) -> Vec<Event> {
         match f.cmd {
             cmd::TICK => {
                 let c = self.symbols.read().unwrap();
-                let mut last = self.last.lock().unwrap();
+                let last = &mut self.last;
                 records::ticks(&f.payload)
                     .into_iter()
                     .filter_map(|t| {
@@ -653,16 +715,20 @@ impl Events {
 
     /// Like [`Events::recv`] but yields every event of a multi-tick frame.
     pub async fn recv_batch(&mut self) -> Option<Vec<Event>> {
+        if !self.pending.is_empty() {
+            return Some(self.pending.drain(..).collect());
+        }
         loop {
-            match self.rx.recv().await {
-                Ok(f) => {
-                    let v = self.decode(&f);
-                    if !v.is_empty() {
-                        return Some(v);
-                    }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return None,
+            if self.done {
+                return None;
+            }
+            let Some(f) = self.next_frame().await else {
+                self.done = true;
+                return Some(vec![Event::Disconnected]);
+            };
+            let v = self.decode(&f);
+            if !v.is_empty() {
+                return Some(v);
             }
         }
     }

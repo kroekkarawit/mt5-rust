@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/your-org/mt5-rust"
-rust-version = "1.80"
+rust-version = "1.89"
 
 [workspace.dependencies]
 mt5-proto = { path = "crates/mt5-proto" }
@@ -28,3 +28,9 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+# unwinding stays on: a panic in one request task must not take down a daemon that runs EAs
