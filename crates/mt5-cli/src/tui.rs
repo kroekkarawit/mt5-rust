@@ -32,7 +32,7 @@ const TFS: [&str; 9] = ["M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1", "MN1"]
 const TF_SECS: [i64; 9] = [60, 300, 900, 1800, 3600, 14400, 86400, 0, 0]; // W1/MN1: no live bar roll
 const LOAD: usize = 800;
 /// Horizontal zoom levels: (screen cells per candle, bars per candle). Zooming out makes the
-/// candles thinner, down to half a cell; bars are never merged (switch timeframe for more history).
+/// candles thinner, down to one line per candle; bars are never merged (switch timeframe for more history).
 const ZOOMS: [(u16, usize); 5] = [(6, 1), (4, 1), (3, 1), (2, 1), (1, 1)];
 const ZOOM_DEFAULT: usize = 3;
 const DEFAULT_WATCH: [&str; 7] = ["XAUUSD", "GOLD", "EURUSD", "GBPUSD", "USDJPY", "BTCUSD", "US30"];
@@ -119,7 +119,8 @@ enum Msg {
     /// an EA was started or stopped: (message, ok)
     EaDone(String, bool),
     /// connecting an alert channel: a step, then the result
-    AlertStep(String),
+    /// token accepted and saved; still waiting for Start
+    AlertTelegramSaved(alerts::Telegram),
     AlertTelegram(alerts::Telegram),
     AlertDiscord(alerts::Discord),
     AlertFailed(String),
@@ -797,13 +798,21 @@ impl App {
             }
             Msg::Err(e) => self.info(e, true),
             Msg::Info(t) => self.info(t, false),
-            Msg::AlertStep(t) => self.alert_busy = Some(t),
-            Msg::AlertTelegram(t) => {
-                self.alert_busy = None;
+            Msg::AlertTelegramSaved(t) => {
+                self.alert_busy = Some(format!("Open t.me/{} in Telegram and press Start — the bot then sends a test message", t.bot));
                 self.alerts = alerts::load();
                 self.alerts.telegram = Some(t);
                 self.save_alerts();
-                self.info("Telegram connected: the bot sent you a test message", false);
+            }
+            Msg::AlertTelegram(t) => {
+                self.alert_busy = None;
+                self.alerts = alerts::load();
+                // keep whatever was switched meanwhile; only fill in the chat
+                if let Some(x) = self.alerts.telegram.as_mut().filter(|x| x.token == t.token) {
+                    x.chat_id = t.chat_id;
+                    self.save_alerts();
+                    self.info("Telegram connected: the bot sent you a test message", false);
+                }
             }
             Msg::AlertDiscord(d) => {
                 self.alert_busy = None;
@@ -1053,11 +1062,14 @@ impl App {
                 self.alert_busy = Some("checking the token…".into());
                 let tx = self.tx.clone();
                 spawn(&self.tx, async move {
-                    match alerts::telegram_connect(&text, |m| {
-                        let _ = tx.send(Msg::AlertStep(m));
-                    })
-                    .await
-                    {
+                    let token = text;
+                    let bot = match alerts::telegram_bot(&token).await {
+                        Ok(b) => b,
+                        Err(e) => return Msg::AlertFailed(format!("Telegram: {e:#}")),
+                    };
+                    let t = alerts::Telegram { token, chat_id: String::new(), on: true, bot };
+                    let _ = tx.send(Msg::AlertTelegramSaved(t.clone()));
+                    match alerts::telegram_wait_chat(t, 600).await {
                         Ok(t) => Msg::AlertTelegram(t),
                         Err(e) => Msg::AlertFailed(format!("Telegram: {e:#}")),
                     }
@@ -2235,7 +2247,7 @@ fn ui(f: &mut Frame, app: &mut App) {
 fn draw_ask(f: &mut Frame, app: &App) {
     let Some((ask, text)) = &app.ask else { return };
     let (title, help): (&str, &[&str]) = match ask {
-        Ask::TelegramToken => (" Connect Telegram ", &["1. In Telegram, open @BotFather and send /newbot, pick a name", "2. Paste the token it gives you here and press Enter", "3. Then open your bot's chat and press Start (we wait 2 min)"]),
+        Ask::TelegramToken => (" Connect Telegram ", &["1. In Telegram, open @BotFather and send /newbot, pick a name", "2. Paste the token it gives you here and press Enter", "3. Then open your bot's chat in Telegram and press Start"]),
         Ask::DiscordWebhook => (" Connect Discord ", &["Server settings → Integrations → Webhooks → New Webhook,", "pick the channel, Copy Webhook URL, paste it here, Enter"]),
         Ask::DisconnectWait => (" Alert when offline longer than ", &["e.g. 90s, 3m, 10m"]),
     };
@@ -2332,7 +2344,7 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
                     _ => "Mac notification",
                 };
                 let note = match *ch {
-                    "telegram" => c.telegram.as_ref().map(|t| format!("bot {} → chat {} · e change", alerts::mask(&t.token), t.chat_id)),
+                    "telegram" => c.telegram.as_ref().map(|t| if t.chat_id.is_empty() { format!("waiting — press Start in t.me/{}", t.bot) } else { format!("bot {} → chat {} · e change", alerts::mask(&t.token), t.chat_id) }),
                     "discord" => c.discord.as_ref().map(|d| format!("webhook {} · e change", alerts::mask(&d.webhook))),
                     _ => Some(String::new()),
                 }
@@ -2670,13 +2682,15 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
     let sub = |p: f64| -> i64 { (((hi - p) / (hi - lo)) * subs).floor().clamp(-1.0, subs) as i64 };
     let buf = f.buffer_mut();
 
-    // candles: two vertical sub-pixels per cell (▀ ▄ █ for bodies, │ ╵ ╷ for wicks). Bodies take
-    // ~75% of the column like TradingView: whole cells plus a left-half cell (▘ ▖ ▌), so the gap
-    // between candles can be half a cell.
-    let halves = ((per as f64 * 2.0 * 0.75).round() as u16).max(2); // body width in half cells
-    let (full_cells, half_cell) = (halves / 2, halves % 2 == 1);
-    let wick_dx = halves / 4; // the cell holding the body's centre
-    let thin = per == 1; // one candle per cell: half-cell body (▌ ▘ ▖), hairline wick (▏)
+    // candles: two vertical sub-pixels per cell. The wick (│ ╵ ╷) sits at the centre of a cell, so
+    // the body must be centred on that same cell: an odd number of whole cells (███), or an even
+    // width made of a right half, whole cells and a left half (▐█▌). One candle per cell: a heavy
+    // line for the body and a light one for the wick, both centred (┃ ╽ ╿ ╹ ╻ │ ╵ ╷).
+    let width = if per <= 4 { per.saturating_sub(1) } else { (per as f64 * 0.7).round() as u16 }; // body width in cells
+    let thin = width == 0;
+    let even = width % 2 == 0;
+    let span = if even { width + 1 } else { width }; // cells the body touches
+    let wick_dx = span / 2;
     for (i, b) in vis.iter().enumerate() {
         let x = plot.x + i as u16 * per;
         let col = if b.c >= b.o { UP } else { DOWN };
@@ -2691,24 +2705,30 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
                     c.set_char(ch).set_fg(col);
                 }
             };
-            if u == 2 || d == 2 {
+            if thin {
+                let ch = match (u, d) {
+                    (2, 2) => '┃',
+                    (1, 2) => '╽',
+                    (2, 1) => '╿',
+                    (2, 0) => '╹',
+                    (0, 2) => '╻',
+                    (1, 1) => '│',
+                    (1, 0) => '╵',
+                    (0, 1) => '╷',
+                    _ => continue,
+                };
+                put(0, ch);
+            } else if u == 2 || d == 2 {
                 // where the wick meets the body a cell can't show both halves: fill it (same on
                 // every body cell, so the body edge stays straight and the wick stays attached)
-                let (top, bottom) = (u >= 1, d >= 1);
-                let (whole, left) = match (top, bottom) {
-                    (true, true) => ('█', '▌'),
-                    (true, false) => ('▀', '▘'),
-                    _ => ('▄', '▖'),
+                let (whole, left, right) = match (u >= 1, d >= 1) {
+                    (true, true) => ('█', '▌', '▐'),
+                    (true, false) => ('▀', '▘', '▝'),
+                    _ => ('▄', '▖', '▗'),
                 };
-                if thin {
-                    put(0, left);
-                    continue;
-                }
-                for dx in 0..full_cells {
-                    put(dx, whole);
-                }
-                if half_cell {
-                    put(full_cells, left);
+                for dx in 0..span {
+                    let edge = even && (dx == 0 || dx == span - 1);
+                    put(dx, if !edge { whole } else if dx == 0 { right } else { left });
                 }
             } else {
                 let ch = match (u, d) {
@@ -2717,11 +2737,7 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
                     (0, 1) => '╷',
                     _ => continue,
                 };
-                if thin {
-                    put(0, '▏');
-                } else {
-                    put(wick_dx, ch);
-                }
+                put(wick_dx, ch);
             }
         }
     }

@@ -33,8 +33,12 @@ pub const CHANNELS: &[&str] = &["telegram", "discord", "mac"];
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Telegram {
     pub token: String,
+    /// "" until someone presses Start in the bot's chat (found on the next check or alert)
     pub chat_id: String,
     pub on: bool,
+    /// the bot's @username, to say where to press Start
+    #[serde(default)]
+    pub bot: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,7 +202,20 @@ async fn send_all(c: &Config, title: &str, body: &str, account: &str) -> Vec<(&'
     let text = format!("{title}\n{body}\n— {account}");
     let mut out = vec![];
     if let Some(t) = c.telegram.as_ref().filter(|t| t.on) {
-        out.push(("telegram", send_telegram(t, &text).await));
+        let mut t = t.clone();
+        if t.chat_id.is_empty() {
+            // the token was saved before anyone pressed Start: look again now
+            if let Ok(Some(id)) = telegram_find_chat(&t.token, 0).await {
+                t.chat_id = id;
+                let mut now = load();
+                if let Some(x) = now.telegram.as_mut().filter(|x| x.token == t.token) {
+                    x.chat_id = t.chat_id.clone();
+                    let _ = save(&now);
+                }
+            }
+        }
+        let r = if t.chat_id.is_empty() { Err(anyhow::anyhow!("telegram: press Start in t.me/{} first", t.bot)) } else { send_telegram(&t, &text).await };
+        out.push(("telegram", r));
     }
     if let Some(d) = c.discord.as_ref().filter(|d| d.on) {
         out.push(("discord", send_discord(d, title, body, account).await));
@@ -251,38 +268,50 @@ pub fn ea_event(msg: &str) -> Option<&'static str> {
 
 /// Check a bot token, wait (up to 2 min) for the person to press Start in the bot's chat to learn
 /// the chat id, then send a test message. `progress` gets the steps to show.
-pub async fn telegram_connect(token: &str, progress: impl Fn(String)) -> Result<Telegram> {
-    let token = token.trim().to_string();
-    let me: serde_json::Value = http().get(format!("https://api.telegram.org/bot{token}/getMe")).send().await.map_err(|e| anyhow::anyhow!("telegram: {}", e.without_url()))?.json().await.unwrap_or_default();
+/// Check a bot token (getMe): the bot's @username.
+pub async fn telegram_bot(token: &str) -> Result<String> {
+    let me: serde_json::Value = http().get(format!("https://api.telegram.org/bot{}/getMe", token.trim())).send().await.map_err(|e| anyhow::anyhow!("telegram: {}", e.without_url()))?.json().await.unwrap_or_default();
     if me["ok"] != true {
         bail!("Telegram does not accept that token (copy it again from @BotFather)");
     }
-    let bot = me.pointer("/result/username").and_then(|v| v.as_str()).unwrap_or("your bot").to_string();
-    progress(format!("Open t.me/{bot} in Telegram and press Start (or send it any message) — waiting up to 2 min…"));
-    let mut offset = 0i64;
-    let until = std::time::Instant::now() + Duration::from_secs(120);
+    Ok(me.pointer("/result/username").and_then(|v| v.as_str()).unwrap_or("your bot").to_string())
+}
+
+/// The chat that last messaged the bot (pressing Start sends /start), waiting up to `wait_s`.
+pub async fn telegram_find_chat(token: &str, wait_s: u64) -> Result<Option<String>> {
+    let url = format!("https://api.telegram.org/bot{token}/getUpdates?timeout={wait_s}");
+    let u: serde_json::Value = http().get(url).timeout(Duration::from_secs(wait_s + 10)).send().await.map_err(|e| anyhow::anyhow!("telegram: {}", e.without_url()))?.json().await.unwrap_or_default();
+    if u["ok"] != true {
+        // e.g. the bot has a webhook set, which turns getUpdates off
+        bail!("telegram: {}", u["description"].as_str().unwrap_or("getUpdates refused"));
+    }
+    Ok(u["result"].as_array().into_iter().flatten().filter_map(|x| x.pointer("/message/chat/id").or_else(|| x.pointer("/my_chat_member/chat/id"))?.as_i64()).next_back().map(|id| id.to_string()))
+}
+
+/// Wait (up to `secs`) for someone to press Start, then send a test message.
+pub async fn telegram_wait_chat(mut t: Telegram, secs: u64) -> Result<Telegram> {
+    let until = std::time::Instant::now() + Duration::from_secs(secs);
     while std::time::Instant::now() < until {
-        let u: serde_json::Value = match http().get(format!("https://api.telegram.org/bot{token}/getUpdates?timeout=20&offset={offset}")).timeout(Duration::from_secs(30)).send().await {
-            Ok(r) => r.json().await.unwrap_or_default(),
-            Err(_) => {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                continue;
+        match telegram_find_chat(&t.token, 20).await {
+            Ok(Some(id)) => {
+                t.chat_id = id;
+                send_telegram(&t, "✅ mt5 alerts are connected to this chat").await?;
+                return Ok(t);
             }
-        };
-        let mut chat = None;
-        for x in u["result"].as_array().cloned().unwrap_or_default() {
-            offset = offset.max(x["update_id"].as_i64().unwrap_or(0) + 1);
-            if let Some(id) = x.pointer("/message/chat/id").and_then(|v| v.as_i64()) {
-                chat = Some(id.to_string());
-            }
-        }
-        if let Some(chat_id) = chat {
-            let t = Telegram { token, chat_id, on: true };
-            send_telegram(&t, "✅ mt5 alerts are connected to this chat").await?;
-            return Ok(t);
+            Ok(None) => {}
+            Err(e) if e.to_string().contains("webhook") => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_secs(2)).await,
         }
     }
-    bail!("no message reached @{bot} within 2 minutes; try again and press Start in the bot's chat")
+    bail!("no one pressed Start in t.me/{} yet; alerts begin once you do", t.bot)
+}
+
+/// CLI setup: check the token, then wait for Start.
+pub async fn telegram_connect(token: &str, progress: impl Fn(String)) -> Result<Telegram> {
+    let token = token.trim().to_string();
+    let bot = telegram_bot(&token).await?;
+    progress(format!("Open t.me/{bot} in Telegram and press Start (or send it any message) — waiting up to 2 min…"));
+    telegram_wait_chat(Telegram { token, chat_id: String::new(), on: true, bot }, 120).await
 }
 
 /// Check a webhook URL and post a test message with it.
@@ -346,7 +375,7 @@ fn print_status(c: &Config) {
     for ch in CHANNELS {
         let (set, on) = c.channel(ch);
         let detail = match *ch {
-            "telegram" => c.telegram.as_ref().map(|t| format!("bot {} → chat {}", mask(&t.token), t.chat_id)),
+            "telegram" => c.telegram.as_ref().map(|t| if t.chat_id.is_empty() { format!("bot {} → waiting: press Start in t.me/{}", mask(&t.token), t.bot) } else { format!("bot {} → chat {}", mask(&t.token), t.chat_id) }),
             "discord" => c.discord.as_ref().map(|d| format!("webhook {}", mask(&d.webhook))),
             _ => Some(if cfg!(target_os = "macos") { "macOS notification center".into() } else { "notify-send".into() }),
         };
