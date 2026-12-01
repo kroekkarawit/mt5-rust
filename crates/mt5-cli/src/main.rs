@@ -14,6 +14,7 @@ mod home;
 mod human;
 mod ta;
 mod tui;
+mod update;
 
 use std::future::Future;
 use std::io::{IsTerminal, Write};
@@ -27,7 +28,7 @@ use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 
 #[derive(Parser, Clone)]
-#[command(name = "mt5", version, about = "MetaTrader 5 without the terminal. Tables for people, JSON for scripts and AI agents.")]
+#[command(name = "mt5", version = update::version(), about = "MetaTrader 5 without the terminal. Tables for people, JSON for scripts and AI agents.")]
 pub struct Cli {
     /// Saved account to use (see `mt5 accounts`); default: the one set with `mt5 use`
     #[arg(short = 'a', long, env = "MT5_ACCOUNT", global = true)]
@@ -225,6 +226,15 @@ pub enum Cmd {
     Probe { server: String },
     /// Remembered server → host entries
     Hosts,
+    /// Update mt5 to the latest version on GitHub and restart running sessions on it
+    Update {
+        /// Only say whether a newer version exists
+        #[arg(long)]
+        check: bool,
+        /// Install from GitHub even if mt5 was built from a local clone
+        #[arg(long)]
+        github: bool,
+    },
     /// Connect and complete the encrypted handshake (no login)
     Hello,
     /// Expert advisors running in the background session: start, list, logs, stop, backtest
@@ -509,6 +519,7 @@ async fn run(cli: &Cli) -> Result<i32> {
             out.emit(&json!({ "account": name, "session_stopped": stopped, "forgotten": forget })).await?;
         }
         Cmd::Tui { symbol, tf, watch } => return home::run(cli, symbol.clone(), tf.clone(), watch.clone()).await,
+        Cmd::Update { check, github } => return update::command(*check, *github).await,
         _ if cli.no_daemon => {
             let c = creds(cli)?;
             let pw = c.password.as_deref().context("no password: use `mt5 login <name>` or set MT5_PASSWORD")?;
@@ -851,7 +862,7 @@ pub async fn exec(cmd: &Cmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
             out.emit(&Value::Array(list)).await?;
             return Ok(if failed { 2 } else { 0 });
         }
-        Cmd::Login { .. } | Cmd::Accounts { .. } | Cmd::Use { .. } | Cmd::Logout { .. } | Cmd::Servers { .. } | Cmd::Probe { .. } | Cmd::Hosts | Cmd::Hello | Cmd::Daemon { .. } | Cmd::Tui { .. } => bail!("not an account command"),
+        Cmd::Login { .. } | Cmd::Accounts { .. } | Cmd::Use { .. } | Cmd::Logout { .. } | Cmd::Servers { .. } | Cmd::Probe { .. } | Cmd::Hosts | Cmd::Update { .. } | Cmd::Hello | Cmd::Daemon { .. } | Cmd::Tui { .. } => bail!("not an account command"),
     }
     Ok(0)
 }

@@ -24,7 +24,12 @@ No Windows, no Wine, no EA bridge. Runs on macOS, Linux and a Raspberry Pi.
 ```sh
 cargo install --path crates/mt5-cli   # puts `mt5` on your PATH (~/.cargo/bin)
 mt5                                   # first time: add-account wizard; then: the trading screen
+mt5 update                            # later: pull the latest, rebuild, restart running sessions
 ```
+
+When you close the trading screen, `mt5` says if a newer version is on GitHub (checked in the
+background at most every 6 hours; `MT5_NO_UPDATE_CHECK=1` turns it off). `mt5 update --check`
+only asks; `mt5 update --github` installs from GitHub instead of the clone you built from.
 
 Inside the screen, `a` lists your accounts with their session status, Enter switches, `n` adds one.
 Everything is also a plain command:

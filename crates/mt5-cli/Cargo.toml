@@ -11,6 +11,7 @@ name = "mt5"
 path = "src/main.rs"
 
 [dependencies]
+reqwest.workspace = true
 mt5-client.workspace = true
 mt5-ea.workspace = true
 tokio.workspace = true

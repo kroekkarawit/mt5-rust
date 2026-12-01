@@ -6,7 +6,7 @@ members = ["crates/mt5-proto", "crates/mt5-client", "crates/mt5-ea", "crates/mt5
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/your-org/mt5-rust"
+repository = "https://github.com/kroekkarawit/mt5-rust"
 rust-version = "1.89"
 
 [workspace.dependencies]

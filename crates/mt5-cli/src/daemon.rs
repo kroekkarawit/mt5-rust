@@ -164,6 +164,24 @@ pub async fn open_stream(c: &Creds, argv: Vec<String>, tx: tokio::sync::mpsc::Un
     }))
 }
 
+/// Every running session: (server, login, pid).
+pub async fn sessions() -> Vec<(String, u64, u32)> {
+    let mut out = vec![];
+    if let Ok(rd) = std::fs::read_dir(run_dir()) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_some_and(|x| x == "sock") {
+                if let Some(v) = status_at(&p).await {
+                    if let (Some(s), Some(l), Some(pid)) = (v["server"].as_str(), v["login"].as_u64(), v["pid"].as_u64()) {
+                        out.push((s.to_string(), l, pid as u32));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Is a session running for this account?
 pub async fn running(c: &Creds) -> bool {
     UnixStream::connect(sock_path(c)).await.is_ok()
