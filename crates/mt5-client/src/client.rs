@@ -247,14 +247,25 @@ impl Client {
     pub fn spawn_keepalive(self: &Arc<Self>, every: Duration) -> tokio::task::JoinHandle<()> {
         let me = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut failed = 0;
             loop {
                 tokio::time::sleep(every).await;
                 let Some(c) = me.upgrade() else { break };
                 if c.session.is_closed() {
                     break;
                 }
-                if let Err(e) = c.ping().await {
-                    tracing::warn!("keepalive ping failed: {e}");
+                match c.ping().await {
+                    Ok(()) => failed = 0,
+                    Err(e) => {
+                        failed += 1;
+                        tracing::warn!("keepalive ping failed ({failed}): {e}");
+                        // a dead socket (e.g. after the machine slept) never reports closing by
+                        // itself: give up on it so the owner reconnects
+                        if failed >= 2 {
+                            c.session.close().await;
+                            break;
+                        }
+                    }
                 }
             }
         })

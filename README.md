@@ -88,16 +88,18 @@ orders / 30-day history. It remembers symbol, timeframe, zoom, indicators and lo
 | `1`–`9` | M1 M5 M15 M30 H1 H4 D1 W1 MN1 |
 | `Shift+←` `Shift+→`, `+` `-`, mouse wheel | more / fewer candles (thinner / wider) |
 | `↑` `↓` | stretch / squeeze the price axis |
-| `←` `→` `PgUp` `PgDn` | scroll back in time (older bars load on demand) |
+| `←` `→` `PgUp` `PgDn`, horizontal wheel / trackpad swipe, drag the chart | scroll back in time (older bars load on demand) |
 | `End` / `Home` | back to now / reset zoom and scale |
 | `x`, mouse | crosshair and ruler |
 | `i` / `o` | cycle overlay MA → EMA → BB / oscillator RSI → MACD → ATR |
 | `a` | accounts: switch, add |
 | `Tab`, `Enter` | focus chart / watchlist / bottom panel, open symbol |
-| `h` | Positions / Orders / History |
+| `h` | Positions / Orders / History / EA (status and log of the account's EAs) |
 | `r` / `q` | reload / quit |
 
-On a real account every order asks y/n first. It runs through the same background session as the CLI
+Orders go out at once (only `C` / `P` / `L` ask), and every result is checked against the server:
+fill vs quote, the position and its SL/TP, or the close; a mismatch stays on screen in red. If the
+connection drops the screen reconnects and fills in the missed bars. It runs through the same background session as the CLI
 (about 25 MB RAM in total). Screenshots are rendered from the app itself
 (`MT5_TUI_SNAPSHOT`, `MT5_TUI_SNAPSHOT_HTML`, `MT5_TUI_MASK`).
 

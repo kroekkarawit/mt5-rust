@@ -134,7 +134,12 @@ impl Session {
         }
     }
 
+    /// Close the socket and fail every pending request. Also used on a socket that stopped
+    /// answering (half-open after sleep or a network change), where no close frame ever arrives.
     pub async fn close(&self) {
-        let _ = self.sink.lock().await.close().await;
+        *self.shared.closed.lock().unwrap() = true;
+        self.reader.abort();
+        self.shared.waiters.lock().unwrap().clear();
+        let _ = tokio::time::timeout(Duration::from_secs(2), async { self.sink.lock().await.close().await }).await;
     }
 }

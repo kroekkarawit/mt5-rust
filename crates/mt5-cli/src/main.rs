@@ -675,7 +675,7 @@ pub async fn exec(cmd: &Cmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
             let mut ev = c.events();
             let names: Vec<&str> = symbols.iter().map(String::as_str).collect();
             let wanted: Vec<String> = c.subscribe_ticks(&names).await?.into_iter().map(|s| s.name).collect();
-            return stream(&mut ev, *seconds, Some(&wanted), out).await;
+            return stream(&c, &mut ev, *seconds, Some(&wanted), out).await;
         }
         Cmd::Watch { symbols, seconds } => {
             let mut ev = c.events();
@@ -683,7 +683,7 @@ pub async fn exec(cmd: &Cmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
                 let names: Vec<&str> = symbols.iter().map(String::as_str).collect();
                 c.subscribe_ticks(&names).await?;
             }
-            return stream(&mut ev, *seconds, None, out).await;
+            return stream(&c, &mut ev, *seconds, None, out).await;
         }
         Cmd::Positions => out.emit(&serde_json::to_value(c.positions_and_orders().await?.0)?).await?,
         Cmd::Position { ticket } => {
@@ -890,15 +890,21 @@ where
 }
 
 /// Event stream. `ticks_of`: only ticks of these symbols; `None`: every event.
-async fn stream(ev: &mut mt5_client::client::Events, seconds: u64, ticks_of: Option<&[String]>, out: &mut Out) -> Result<i32> {
+async fn stream(c: &Client, ev: &mut mt5_client::client::Events, seconds: u64, ticks_of: Option<&[String]>, out: &mut Out) -> Result<i32> {
     let until = (seconds > 0).then(|| tokio::time::Instant::now() + Duration::from_secs(seconds));
+    // the event channel outlives a dropped connection (the client still holds its sender), so
+    // look at the connection itself too, or a stream on a dead session would wait forever
+    let mut check = tokio::time::interval(Duration::from_secs(2));
     loop {
-        let next = match until {
-            Some(t) => match tokio::time::timeout_at(t, ev.recv()).await {
-                Ok(e) => e,
-                Err(_) => return Ok(0),
-            },
-            None => ev.recv().await,
+        let next = tokio::select! {
+            e = ev.recv() => e,
+            _ = check.tick() => {
+                if c.is_closed() {
+                    return Err(anyhow!("connection closed"));
+                }
+                continue;
+            }
+            _ = async { match until { Some(t) => tokio::time::sleep_until(t).await, None => std::future::pending().await } } => return Ok(0),
         };
         let e = match next {
             None | Some(Event::Disconnected) => return Err(anyhow!("connection closed")),

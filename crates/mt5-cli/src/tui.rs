@@ -117,6 +117,10 @@ enum Msg {
     Err(String),
     Accounts(Vec<(accounts::Entry, bool)>),
     Eas(Vec<Value>),
+    /// the tick stream of this generation ended (connection lost or session restarted)
+    StreamEnded(u64),
+    /// recent log lines of the EA shown in the EA tab
+    EaLog(String),
 }
 
 struct App {
@@ -148,6 +152,8 @@ struct App {
     ruler_a: Option<(i64, f64)>,
     ruler_b: Option<(i64, f64)>,
     drag_from: Option<(u16, u16)>,
+    /// panning the chart with the mouse: (column where the drag started, scroll at that moment)
+    pan_from: Option<(u16, usize)>,
     /// chart geometry from the last draw, to turn screen cells into bars and prices
     geom: std::cell::RefCell<Option<Geom>>,
     overlay: Overlay,
@@ -155,11 +161,18 @@ struct App {
     watch: Vec<WatchItem>,
     watch_state: TableState,
     stream: Option<tokio::task::JoinHandle<()>>,
+    /// bumped on every (re)start so a late "ended" from an old stream is ignored
+    stream_gen: u64,
+    /// when the last tick arrived, or the stream was (re)started
+    last_tick: std::time::Instant,
+    /// the stream dropped and is being reopened
+    reconnecting: bool,
     summary: Option<Value>,
     /// `mt5 ea list` of this account
     eas: Vec<Value>,
     history: Vec<Value>,
     tab: usize,
+    ea_log: String,
     bottom_state: TableState,
     focus: Focus,
     status: Option<(String, bool, Instant)>,
@@ -297,6 +310,17 @@ impl App {
         });
     }
 
+    /// Fetch recent bars and merge them in (fills a gap after a reconnect, keeps scroll/zoom).
+    fn load_bars_keep_view(&self) {
+        let (c, sym, tf) = (self.creds.clone(), self.symbol.clone(), self.tf);
+        spawn(&self.tx, async move {
+            match daemon::run_json(&c, args(&["bars", &sym, "--tf", TFS[tf], "--count", "500"]), false).await {
+                Ok((v, _)) => Msg::Bars { sym, tf, bars: bars_from(&v.into_iter().next().unwrap_or_default()), older: false },
+                Err(e) => Msg::Err(format!("bars: {e}")),
+            }
+        });
+    }
+
     fn refresh_last_bars(&self) {
         let (c, sym, tf) = (self.creds.clone(), self.symbol.clone(), self.tf);
         spawn(&self.tx, async move {
@@ -330,6 +354,18 @@ impl App {
             match daemon::run_json(&c, args(&["ea", "list"]), false).await {
                 Ok((v, 0)) => Msg::Eas(v.into_iter().next().and_then(|x| x.as_array().cloned()).unwrap_or_default()),
                 _ => Msg::Eas(vec![]),
+            }
+        });
+    }
+
+    /// Log tail of the selected EA (EA tab).
+    fn refresh_ea_log(&self) {
+        let Some(id) = self.eas.get(self.bottom_state.selected().unwrap_or(0)).or(self.eas.first()).and_then(|e| e["id"].as_str()).map(String::from) else { return };
+        let c = self.creds.clone();
+        spawn(&self.tx, async move {
+            match daemon::run_json(&c, args(&["ea", "logs", &id, "-n", "200"]), false).await {
+                Ok((v, _)) => Msg::EaLog(v.into_iter().next().and_then(|x| x["log"].as_str().map(String::from)).unwrap_or_default()),
+                Err(e) => Msg::EaLog(format!("(log: {e})")),
             }
         });
     }
@@ -394,19 +430,35 @@ impl App {
         }
         let mut argv = vec!["ticks".to_string()];
         argv.extend(self.watch.iter().map(|w| w.name.clone()));
+        self.stream_gen += 1;
+        let gen = self.stream_gen;
+        self.last_tick = std::time::Instant::now();
         let (tx2, mut rx2) = unbounded_channel::<Value>();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             while let Some(v) = rx2.recv().await {
                 if tx.send(Msg::Tick(v)).is_err() {
-                    break;
+                    return;
                 }
             }
+            // the stream task finished (or failed to open): reconnect
+            let _ = tx.send(Msg::StreamEnded(gen));
         });
-        match daemon::open_stream(&self.creds, argv, tx2).await {
-            Ok(h) => self.stream = Some(h),
-            Err(e) => self.info(format!("tick stream: {e}"), true),
+        let open = tokio::time::timeout(Duration::from_secs(10), daemon::open_stream(&self.creds, argv, tx2)).await;
+        match open {
+            Ok(Ok(h)) => self.stream = Some(h),
+            Ok(Err(e)) => self.info(format!("tick stream: {e}; retrying"), true),
+            Err(_) => self.info("tick stream: session not answering; retrying", true),
         }
+    }
+
+    /// Reopen the stream after it dropped, and reload what was missed meanwhile.
+    async fn reconnect(&mut self) {
+        self.reconnecting = true;
+        self.restart_stream().await;
+        self.load_bars_keep_view();
+        self.refresh_summary();
+        self.refresh_eas();
     }
 
     fn switch_symbol(&mut self, name: String) {
@@ -556,10 +608,26 @@ impl App {
             }
             Msg::Summary(v) => self.summary = Some(v),
             Msg::Eas(v) => self.eas = v,
+            Msg::EaLog(l) => self.ea_log = l,
             Msg::History(h) => self.history = h,
+            Msg::StreamEnded(gen) => {
+                if gen == self.stream_gen {
+                    self.stream = None;
+                    if !self.reconnecting {
+                        self.info("connection lost, reconnecting…", true);
+                    }
+                    self.reconnecting = true;
+                    // retried from the 1 s timer, so a session that is down does not spin
+                }
+            }
             Msg::Tick(v) => {
                 if v.get("event").and_then(Value::as_str) != Some("tick") {
                     return;
+                }
+                self.last_tick = std::time::Instant::now();
+                if self.reconnecting {
+                    self.reconnecting = false;
+                    self.info("reconnected", false);
                 }
                 let sym = v.get("symbol").and_then(Value::as_str).unwrap_or("");
                 let bid = v.get("bid").and_then(Value::as_f64).unwrap_or(0.0);
@@ -605,14 +673,32 @@ impl App {
         if self.ticket.is_some() || self.confirm.is_some() || self.accts.is_some() || self.edit.is_some() {
             return;
         }
-        let (inside, pt) = {
+        let (inside, pt, per, width) = {
             let g = self.geom.borrow();
             let inside = g.as_ref().is_some_and(|g| g.contains(x, y));
-            (inside, g.as_ref().filter(|_| inside).and_then(|g| g.point_at(x, y)))
+            (inside, g.as_ref().filter(|_| inside).and_then(|g| g.point_at(x, y)), g.as_ref().map_or(1, |g| g.per.max(1)), g.as_ref().map_or(0, |g| g.plot.width))
         };
+        let max_scroll = self.bars.len().saturating_sub(10);
+        // horizontal wheel / trackpad swipe pans by about 1/20 of the visible bars
+        let step = ((width / per) as usize / 20).max(1);
         match kind {
             MouseEventKind::ScrollUp if inside => self.zoom = self.zoom.saturating_sub(1),
             MouseEventKind::ScrollDown if inside => self.zoom = (self.zoom + 1).min(ZOOMS.len() - 1),
+            // same sense as TradingView: the swipe moves the chart, ScrollRight brings older bars
+            MouseEventKind::ScrollRight if inside => self.scroll = (self.scroll + step).min(max_scroll),
+            MouseEventKind::ScrollLeft if inside => self.scroll = self.scroll.saturating_sub(step),
+            // without the crosshair, dragging the chart slides it (with it, dragging measures)
+            MouseEventKind::Down(crossterm::event::MouseButton::Left) if !self.cross_on => {
+                self.pan_from = inside.then_some((x, self.scroll));
+            }
+            MouseEventKind::Drag(crossterm::event::MouseButton::Left) if !self.cross_on => {
+                if let Some((fx, s0)) = self.pan_from {
+                    // dragging right brings older bars into view
+                    let bars = (x as i64 - fx as i64) / per as i64;
+                    self.scroll = (s0 as i64 + bars).clamp(0, max_scroll as i64) as usize;
+                }
+            }
+            MouseEventKind::Up(crossterm::event::MouseButton::Left) if !self.cross_on => self.pan_from = None,
             _ if !self.cross_on => {}
             MouseEventKind::Moved | MouseEventKind::Drag(_) => self.cross = inside.then_some((x, y)),
             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
@@ -853,10 +939,15 @@ impl App {
                 }
             }
             KeyCode::Char('h') => {
-                self.tab = (self.tab + 1) % 3;
+                self.tab = (self.tab + 1) % 4;
                 self.bottom_state.select(Some(0));
-                if self.tab == 2 {
-                    self.refresh_history();
+                match self.tab {
+                    2 => self.refresh_history(),
+                    3 => {
+                        self.refresh_eas();
+                        self.refresh_ea_log();
+                    }
+                    _ => {}
                 }
             }
             KeyCode::Char('a') => {
@@ -937,7 +1028,8 @@ impl App {
                         let len = match self.tab {
                             0 => self.positions().len(),
                             1 => self.orders().len(),
-                            _ => self.history.len(),
+                            2 => self.history.len(),
+                            _ => self.eas.len(),
                         };
                         (&mut self.bottom_state, len)
                     }
@@ -1008,16 +1100,21 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
         ruler_a: None,
         ruler_b: None,
         drag_from: None,
+        pan_from: None,
         geom: Default::default(),
         overlay: Overlay::Sma,
         osc: Osc::None,
         watch: vec![],
         watch_state: TableState::default().with_selected(Some(0)),
         stream: None,
+        stream_gen: 0,
+        last_tick: std::time::Instant::now(),
+        reconnecting: false,
         summary: None,
         eas: vec![],
         history: vec![],
         tab: 0,
+        ea_log: String::new(),
         bottom_state: TableState::default().with_selected(Some(0)),
         focus: Focus::Chart,
         status: None,
@@ -1041,7 +1138,7 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
     if let Some(l) = saved.lots.filter(|l| *l > 0.0) {
         app.lots = l;
     }
-    app.tab = saved.tab.unwrap_or(0).min(2);
+    app.tab = saved.tab.unwrap_or(0).min(3);
     app.cross_on = saved.crosshair.unwrap_or(false);
     app.saved = saved;
     app.load_symbol(&first);
@@ -1078,10 +1175,19 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
                 _ = every_sec.tick() => {
                     n += 1;
                     app.refresh_summary();
-                    if n % 5 == 0 { app.refresh_eas(); }
+                    if n % 5 == 0 {
+                        app.refresh_eas();
+                        if app.tab == 3 { app.refresh_ea_log(); }
+                    }
                     if n % 30 == 0 { app.refresh_last_bars(); }
                     if n % 60 == 0 && app.tab == 2 { app.refresh_history(); }
                     if n % 10 == 0 { app.save_view(); }
+                    // stream gone (retry every 3 s), or silent for 90 s while it should be
+                    // ticking (a session that died without saying so)
+                    let quiet = app.last_tick.elapsed() > Duration::from_secs(90);
+                    if (app.stream.is_none() && n % 3 == 0) || quiet {
+                        app.reconnect().await;
+                    }
                 }
             }
             // reached the oldest loaded bar: fetch more history
@@ -1235,17 +1341,29 @@ async fn snapshot(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<Msg
         let k = keys[i];
         i += 1;
         term.draw(|f| ui(f, &mut app))?; // the mouse and crosshair need the last frame's geometry
-        // mouse: `%x,y;` move, `@x,y;` click
-        if k == '%' || k == '@' {
+        // mouse: `%x,y;` move, `@x,y;` click, `&x,y;` / `*x,y;` horizontal wheel left / right,
+        // `$x,y,x2;` drag from x to x2
+        if matches!(k, '%' | '@' | '&' | '*' | '$') {
             let end = keys[i..].iter().position(|c| *c == ';').map_or(keys.len(), |p| i + p);
             let txt: String = keys[i..end].iter().collect();
             i = end + 1;
-            if let Some((x, y)) = txt.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))) {
-                if k == '%' {
-                    app.mouse(MouseEventKind::Moved, x, y);
-                } else {
-                    app.mouse(MouseEventKind::Down(crossterm::event::MouseButton::Left), x, y);
-                    app.mouse(MouseEventKind::Up(crossterm::event::MouseButton::Left), x, y);
+            let n: Vec<u16> = txt.split(',').filter_map(|v| v.parse().ok()).collect();
+            if let [x, y, ..] = n[..] {
+                use crossterm::event::MouseButton::Left;
+                match k {
+                    '%' => app.mouse(MouseEventKind::Moved, x, y),
+                    '&' => app.mouse(MouseEventKind::ScrollLeft, x, y),
+                    '*' => app.mouse(MouseEventKind::ScrollRight, x, y),
+                    '$' => {
+                        let x2 = n.get(2).copied().unwrap_or(x);
+                        app.mouse(MouseEventKind::Down(Left), x, y);
+                        app.mouse(MouseEventKind::Drag(Left), x2, y);
+                        app.mouse(MouseEventKind::Up(Left), x2, y);
+                    }
+                    _ => {
+                        app.mouse(MouseEventKind::Down(Left), x, y);
+                        app.mouse(MouseEventKind::Up(Left), x, y);
+                    }
                 }
             }
             continue;
@@ -1993,7 +2111,8 @@ fn draw_osc(f: &mut Frame, area: Rect, app: &App, plot_w: u16, per: u16, vis: Ve
 fn draw_bottom(f: &mut Frame, area: Rect, app: &mut App) {
     let pos = app.positions();
     let ord = app.orders();
-    let tabs = [format!("Positions ({})", pos.len()), format!("Orders ({})", ord.len()), "History 30d".to_string()];
+    let n_run = app.active_eas().len();
+    let tabs = [format!("Positions ({})", pos.len()), format!("Orders ({})", ord.len()), "History 30d".to_string(), if app.eas.is_empty() { "EA".to_string() } else { format!("EA ({n_run}/{})", app.eas.len()) }];
     let mut title = vec![Span::raw(" ")];
     for (i, t) in tabs.iter().enumerate() {
         let st = if i == app.tab { Style::default().fg(Color::Black).bg(Color::Cyan) } else { Style::default().fg(DIM) };
@@ -2011,6 +2130,9 @@ fn draw_bottom(f: &mut Frame, area: Rect, app: &mut App) {
         if x == 0.0 { "-".to_string() } else { fmt_px(x, d) }
     };
     let ea_tix = app.ea_tickets();
+    if app.tab == 3 {
+        return draw_ea_tab(f, area, app, block);
+    }
     let (header, rows, widths): (Vec<&str>, Vec<Row>, Vec<Constraint>) = match app.tab {
         0 => (
             vec!["TICKET", "SYMBOL", "SIDE", "LOTS", "OPEN", "NOW", "SL", "TP", "PROFIT"],
@@ -2097,6 +2219,78 @@ fn draw_bottom(f: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
+/// EA tab: one row per EA, then the selected EA's log (newest at the bottom).
+fn draw_ea_tab(f: &mut Frame, area: Rect, app: &mut App, block: Block) {
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if app.eas.is_empty() {
+        f.render_widget(Paragraph::new(Span::styled("no EA on this account — mt5 ea start threecandle --lots 0.01 [--dry-run]", Style::default().fg(DIM))), inner);
+        return;
+    }
+    let blue = Color::Rgb(130, 170, 255);
+    let rows: Vec<Row> = app
+        .eas
+        .iter()
+        .map(|e| {
+            let (set, st) = (&e["settings"], &e["state"]);
+            let running = e["running"].as_bool() == Some(true);
+            let (status, col) = if !running {
+                ("stopped", DIM)
+            } else if st["locked"].as_bool() == Some(true) {
+                ("daily lock", Color::Yellow)
+            } else if st["pause_until"].as_i64().unwrap_or(0) > std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64) {
+                ("paused", DOWN)
+            } else {
+                ("running", UP)
+            };
+            let (mode, mcol) = if set["dry_run"].as_bool() == Some(true) { ("dry run", Color::Yellow) } else if set["live"].as_bool() == Some(true) { ("REAL", DOWN) } else { ("demo", Color::Reset) };
+            let profit = st["profit"].as_f64().unwrap_or(0.0);
+            let last = e.pointer("/live/last_decision").and_then(Value::as_str).or(st["last_decision"].as_str()).unwrap_or("-");
+            Row::new(vec![
+                Cell::from(Span::styled(e["id"].as_str().unwrap_or("").to_string(), Style::default().fg(blue))),
+                Cell::from(Span::styled(status, Style::default().fg(col))),
+                Cell::from(Span::styled(mode, Style::default().fg(mcol))),
+                Cell::from(set["symbol"].as_str().unwrap_or("").to_string()),
+                Cell::from(set["lots"].to_string()),
+                Cell::from(st["ticket"].as_i64().map(|t| format!("#{t}")).unwrap_or_else(|| "-".into())),
+                Cell::from(format!("{} ({} won)", st["trades"].as_i64().unwrap_or(0), st["wins"].as_i64().unwrap_or(0))),
+                Cell::from(Span::styled(app.money(profit), Style::default().fg(if profit > 0.0 { UP } else if profit < 0.0 { DOWN } else { Color::Reset }))),
+                Cell::from(last.to_string()),
+            ])
+        })
+        .collect();
+    let table_h = (app.eas.len() as u16 + 1).min(inner.height);
+    let [top, gap, bottom] = Layout::vertical([Constraint::Length(table_h), Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+    let _ = gap;
+    let widths = [Constraint::Length(22), Constraint::Length(11), Constraint::Length(8), Constraint::Length(10), Constraint::Length(5), Constraint::Length(13), Constraint::Length(12), Constraint::Length(12), Constraint::Min(20)];
+    let t = Table::new(rows, widths)
+        .header(Row::new(vec!["EA", "STATUS", "MODE", "SYMBOL", "LOTS", "TRADE", "TRADES", "PROFIT", "LAST DECISION"]).style(Style::default().fg(DIM)))
+        .row_highlight_style(if app.focus == Focus::Bottom { Style::default().bg(Color::Rgb(40, 44, 52)) } else { Style::default() });
+    f.render_stateful_widget(t, top, &mut app.bottom_state);
+    if bottom.height == 0 {
+        return;
+    }
+    let lines: Vec<&str> = app.ea_log.lines().collect();
+    let shown = &lines[lines.len().saturating_sub(bottom.height as usize)..];
+    let text: Vec<Line> = shown
+        .iter()
+        .map(|l| {
+            let (ts, msg) = l.split_once("UTC  ").map(|(a, b)| (format!("{a}UTC "), b)).unwrap_or((String::new(), l));
+            let col = if msg.contains("DRY RUN") || msg.starts_with("paused") || msg.contains("lock") {
+                Color::Yellow
+            } else if msg.contains("error") || msg.contains("rejected") || msg.contains("failed") {
+                DOWN
+            } else if msg.ends_with(": signal") || msg.starts_with("BUY ") || msg.starts_with("SELL ") || msg.starts_with("closed #") || msg.starts_with("trailing #") {
+                blue
+            } else {
+                Color::Reset
+            };
+            Line::from(vec![Span::styled(ts, Style::default().fg(DIM)), Span::styled(msg.to_string(), Style::default().fg(col))])
+        })
+        .collect();
+    f.render_widget(Paragraph::new(text), bottom);
+}
+
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     if let Some((s, err, at)) = &app.status {
         if at.elapsed() < Duration::from_secs(if *err { 30 } else { 10 }) {
@@ -2105,20 +2299,6 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         }
     }
     let mut spans = vec![];
-    if let Some(e) = app.active_eas().first() {
-        let d = e.pointer("/live/last_decision").and_then(Value::as_str).or(e.pointer("/state/last_decision").and_then(Value::as_str)).map(String::from).or_else(|| {
-            // after a restart: the last log line without its timestamp
-            e["last_log"].as_str().map(|l| l.split_once("UTC  ").map(|(_, m)| m.to_string()).unwrap_or_else(|| l.to_string()))
-        });
-        if let Some(d) = d {
-            // "bar 2026-11-30 18:00 closed …" → "18:00 closed …"
-            let d = d.strip_prefix("bar ").and_then(|r| r.get(11..)).map(String::from).unwrap_or(d);
-            let d: String = d.chars().take(70).collect();
-            spans.push(Span::styled(" EA ", Style::default().bg(Color::Rgb(41, 98, 255)).fg(Color::White)));
-            spans.push(Span::styled(format!(" {d} "), Style::default().fg(Color::Rgb(130, 170, 255))));
-            spans.push(Span::styled("│ ", Style::default().fg(DIM)));
-        }
-    }
     let keys: [(&str, &str); 17] = [
         ("b/s", "buy/sell"),
         ("1-9", "timeframe"),
