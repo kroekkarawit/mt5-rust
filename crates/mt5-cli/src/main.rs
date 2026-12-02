@@ -502,6 +502,16 @@ async fn main() {
     std::process::exit(code);
 }
 
+/// This program's path. On Linux, once `mt5 update` has renamed a new file over it, the running
+/// process sees its own path as "<path> (deleted)": the new file is at the plain path.
+pub fn exe() -> std::io::Result<std::path::PathBuf> {
+    let p = std::env::current_exe()?;
+    Ok(match p.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) => std::path::PathBuf::from(s),
+        None => p,
+    })
+}
+
 async fn run(cli: &Cli) -> Result<i32> {
     let mut out = Out::stdout(cli);
     let Some(cmd) = &cli.cmd else {

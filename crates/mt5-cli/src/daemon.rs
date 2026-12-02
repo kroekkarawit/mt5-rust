@@ -244,7 +244,7 @@ async fn start_background(c: &Creds) -> Result<()> {
         let _ = std::fs::rename(log_path(c), log_path(c).with_extension("log.1"));
     }
     let log = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(log_path(c))?;
-    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    let mut cmd = std::process::Command::new(crate::exe()?);
     cmd.args(["daemon", "run"])
         .env("MT5_SERVER", &c.server)
         .env("MT5_LOGIN", c.login.to_string())

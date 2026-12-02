@@ -185,7 +185,7 @@ pub async fn command(check_only: bool, from_github: bool) -> Result<i32> {
         println!("Downloading mt5 {tag} ({target}) …");
         replace_binary(&tag, target).await?;
         let _ = std::fs::remove_file(cache_path());
-        let new = Command::new(std::env::current_exe()?).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        let new = Command::new(crate::exe()?).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
         println!("\nUpdated: {} → {}", version(), new.trim_start_matches("mt5 "));
         restart_sessions().await;
         return Ok(0);
@@ -229,7 +229,7 @@ pub async fn command(check_only: bool, from_github: bool) -> Result<i32> {
         }
     }
     let _ = std::fs::remove_file(cache_path());
-    let new = Command::new(std::env::current_exe()?).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let new = Command::new(crate::exe()?).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     println!("\nUpdated: {} → {}", version(), new.trim_start_matches("mt5 "));
     restart_sessions().await;
     Ok(0)
@@ -255,7 +255,7 @@ async fn replace_binary(tag: &str, target: &str) -> Result<()> {
     if got != want {
         bail!("checksum mismatch for {asset}: expected {want}, got {got}; nothing was changed");
     }
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = crate::exe()?.canonicalize()?;
     let dir = exe.parent().context("binary without a directory")?;
     let work = dir.join(format!(".mt5-update-{}", std::process::id()));
     std::fs::create_dir_all(&work).with_context(|| format!("cannot write to {}", dir.display()))?;
