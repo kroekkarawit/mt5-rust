@@ -109,7 +109,7 @@ orders / 30-day history. It remembers symbol, timeframe, zoom, indicators and lo
 | `x`, mouse | crosshair and ruler |
 | `d`, click **✎ Draw** (chart title) | draw: horizontal / vertical line (one point), trend line, arrow (two points), circle, triangle (centre, then a point that sets the size; the centre again: standard size). Click the chart, or move the dot with `←→↑↓` (`Shift` ×5) and press `Enter`; `Esc` cancels. **Move** (`d` → `m`): the drawing under the mouse turns yellow; click to pick it up and click to put it down, or drag it (keys: `←→` pick, `Enter`, arrows, `Enter`). **Alert** (`d` → `a`): click a horizontal or trend line to arm a price alert on it (orange 🔔); the background session watches the price, even with the screen closed, and notifies once on Telegram / Discord / macOS when it crosses the line. **Eraser** (`d` → `e`): the drawing under the mouse turns red, click removes it; right-click also removes one. **Undo** (`u`) takes back the last draw, move, erase or remove-all |
 | `i` / `o`, or ⚙ Settings → Chart | cycle overlay MA → EMA → BB / oscillator RSI → MACD → ATR |
-| ⚙ Settings → Chart → Chart type | candles, Heikin Ashi, bars (OHLC), line |
+| ⚙ Settings → Chart → Chart type | candles, Heikin Ashi, bars (OHLC), line, candle volume (body width = tick volume; zoom in with + for more widths) |
 | ⚙ Settings → Chart → Show | bid and ask lines, your trades of the last 30 days (▲ buy, ▼ sell), time left on the candle under the price, tick volume |
 | drag a position's SL / TP line | move it; drag the entry line to pull out a new SL or TP. Letting go opens the SL/TP dialog with the new price, sent only on Enter |
 | `a`, click the account name | accounts: switch, add (click a row to switch) |

@@ -253,8 +253,11 @@ enum ChartKind {
     HeikinAshi,
     Bars,
     Line,
+    /// candles whose body is as wide as the bar's volume (thin body: little volume)
+    CandleVolume,
 }
-const STYLE_NAMES: [(ChartKind, &str); 4] = [(ChartKind::Candles, "Candles"), (ChartKind::HeikinAshi, "Heikin Ashi"), (ChartKind::Bars, "Bars (OHLC)"), (ChartKind::Line, "Line (close)")];
+// appended, not inserted: views save the index
+const STYLE_NAMES: [(ChartKind, &str); 5] = [(ChartKind::Candles, "Candles"), (ChartKind::HeikinAshi, "Heikin Ashi"), (ChartKind::Bars, "Bars (OHLC)"), (ChartKind::Line, "Line (close)"), (ChartKind::CandleVolume, "Candle volume (body width = volume)")];
 const OVERLAY_NAMES: [(Overlay, &str); 4] = [(Overlay::None, "no overlay"), (Overlay::Sma, "MA 20 / 50"), (Overlay::Ema, "EMA 20 / 50"), (Overlay::Bands, "Bollinger Bands 20")];
 const OSC_NAMES: [(Osc, &str); 4] = [(Osc::None, "no oscillator"), (Osc::Rsi, "RSI 14"), (Osc::Macd, "MACD 12 26 9"), (Osc::Atr, "ATR 14")];
 
@@ -3858,9 +3861,26 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
             }
         }
     }
-    for (i, b) in vis.iter().enumerate().filter(|_| matches!(app.style, ChartKind::Candles | ChartKind::HeikinAshi)) {
-        let x = plot.x + i as u16 * per;
+    // candle volume: the body is 0 (a heavy line) to `2 * wick_dx + 1` cells wide by volume, measured
+    // against the 90th percentile of the visible bars so one spike does not make the rest thin
+    let by_volume = app.style == ChartKind::CandleVolume;
+    let vref = {
+        let mut v: Vec<f64> = vis.iter().map(|b| b.v).filter(|v| *v > 0.0).collect();
+        v.sort_by(|a, b| a.total_cmp(b));
+        v.get((v.len() * 9 / 10).min(v.len().saturating_sub(1))).copied().unwrap_or(0.0)
+    };
+    let widest = 2 * wick_dx + 1;
+    for (i, b) in vis.iter().enumerate().filter(|_| matches!(app.style, ChartKind::Candles | ChartKind::HeikinAshi | ChartKind::CandleVolume)) {
         let col = if b.c >= b.o { UP } else { DOWN };
+        // this candle's body: width in cells, and the cell it starts in (centred on the wick)
+        let (thin, even, span, x) = if by_volume && vref > 0.0 {
+            let w = ((b.v / vref).min(1.0) * widest as f64).round() as u16;
+            let (ev, sp) = (w % 2 == 0, if w % 2 == 0 { w + 1 } else { w });
+            (w == 0, ev, sp, plot.x + i as u16 * per + wick_dx - sp / 2)
+        } else {
+            (thin, even, span, plot.x + i as u16 * per)
+        };
+        let wick_dx = span / 2;
         let (wt, wb) = (sub(b.h), sub(b.l));
         let (bt, bb) = (sub(b.o.max(b.c)), sub(b.o.min(b.c)));
         let kind = |s: i64| if s >= bt && s <= bb { 2 } else if s >= wt && s <= wb { 1 } else { 0 };
