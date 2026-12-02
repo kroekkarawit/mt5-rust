@@ -6,9 +6,9 @@ No Windows, no Wine, no EA bridge. Runs on macOS, Linux and a Raspberry Pi.
 
 ![mt5 trading screen: XAUUSD H1 with MA overlays, market watch, positions and TP line](docs/screenshots/main.png)
 
-> Unofficial. MetaQuotes does not document or endorse this protocol, and it can change with any
-> server build. Use a demo account first. Orders on a real account are refused unless you pass
-> `--live` / `MT5_ALLOW_LIVE=1`.
+> **Not an official MetaQuotes product.** It speaks the MT5 Web Terminal protocol without
+> MetaQuotes' involvement, and using it **may be against some brokers' terms of service**: check
+> yours first. Orders on a real account are refused unless you pass `--live` / `MT5_ALLOW_LIVE=1`.
 
 ## Crates
 
@@ -19,12 +19,23 @@ No Windows, no Wine, no EA bridge. Runs on macOS, Linux and a Raspberry Pi.
 | `mt5-ea` | Expert advisors without I/O: ThreeCandle strategy and an M1-path backtester. |
 | `mt5-cli` | `mt5` binary. One JSON document per command, NDJSON for streams, `{"error":..}` + exit 1 on failure, exit 2 when a trade is rejected. |
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/kroekkarawit/mt5-rust/main/install.sh | sh
+```
+
+One static binary, no Rust needed: macOS (Apple silicon, Intel) and Linux (x86_64, arm64, armv7),
+which includes a Raspberry Pi 3/4/5. It goes to `~/.local/bin/mt5` (`MT5_INSTALL_DIR` changes
+that; `MT5_VERSION=v0.2.0` pins a release) and is checked against the release's SHA256SUMS first.
+
+From source instead (Rust 1.89+): `cargo install --path crates/mt5-cli`.
+
 ## Quick start
 
 ```sh
-cargo install --path crates/mt5-cli   # puts `mt5` on your PATH (~/.cargo/bin)
 mt5                                   # first time: add-account wizard; then: the trading screen
-mt5 update                            # later: pull the latest, rebuild, restart running sessions
+mt5 update                            # later: the newest release (or, built from a clone: pull + rebuild); restarts running sessions
 ```
 
 When you close the trading screen, `mt5` says if a newer version is on GitHub (checked in the
@@ -96,7 +107,11 @@ orders / 30-day history. It remembers symbol, timeframe, zoom, indicators and lo
 | `←` `→` `PgUp` `PgDn`, horizontal wheel / trackpad swipe, drag the chart | scroll back in time (older bars load on demand) |
 | `End` / `Home` | back to now / reset zoom and scale |
 | `x`, mouse | crosshair and ruler |
+| `d`, click **✎ Draw** (chart title) | draw: horizontal / vertical line (one point), trend line, arrow (two points), circle, triangle (centre, then a point that sets the size; the centre again: standard size). Click the chart, or move the dot with `←→↑↓` (`Shift` ×5) and press `Enter`; `Esc` cancels. **Move** (`d` → `m`): the drawing under the mouse turns yellow; click to pick it up and click to put it down, or drag it (keys: `←→` pick, `Enter`, arrows, `Enter`). **Alert** (`d` → `a`): click a horizontal or trend line to arm a price alert on it (orange 🔔); the background session watches the price, even with the screen closed, and notifies once on Telegram / Discord / macOS when it crosses the line. **Eraser** (`d` → `e`): the drawing under the mouse turns red, click removes it; right-click also removes one. **Undo** (`u`) takes back the last draw, move, erase or remove-all |
 | `i` / `o`, or ⚙ Settings → Chart | cycle overlay MA → EMA → BB / oscillator RSI → MACD → ATR |
+| ⚙ Settings → Chart → Chart type | candles, Heikin Ashi, bars (OHLC), line |
+| ⚙ Settings → Chart → Show | bid and ask lines, your trades of the last 30 days (▲ buy, ▼ sell), time left on the candle under the price, tick volume |
+| drag a position's SL / TP line | move it; drag the entry line to pull out a new SL or TP. Letting go opens the SL/TP dialog with the new price, sent only on Enter |
 | `a`, click the account name | accounts: switch, add (click a row to switch) |
 | `,`, click **⚙ Settings** (top right) | settings: chart indicators, start / stop EAs, alert channels and events (`n` opens the alerts tab) |
 | `Tab`, `Enter`, click a symbol or row | focus chart / watchlist / bottom panel, open symbol, select a row |
@@ -108,6 +123,9 @@ fill vs quote, the position and its SL/TP, or the close; a mismatch stays on scr
 connection drops the screen reconnects and fills in the missed bars. It runs through the same background session as the CLI
 (about 25 MB RAM in total). Screenshots are rendered from the app itself
 (`MT5_TUI_SNAPSHOT`, `MT5_TUI_SNAPSHOT_HTML`, `MT5_TUI_MASK`).
+
+Drawings are pinned to bar time and price, so they stay on their candles through scrolling,
+zooming and timeframe changes. They are kept per symbol in `~/.config/mt5-rust/drawings.json`.
 
 ## Expert advisors
 
@@ -122,7 +140,36 @@ mt5 ea list                       # status, open trade, trades / wins / profit, 
 mt5 ea logs -n 50
 mt5 ea stop [id] [--close]        # the open trade keeps its SL unless --close
 mt5 ea resume <id>                # start a stopped EA again with its settings (or ⚙ Settings → EAs)
+mt5 ea inputs <id>                # what can be changed, with current values and limits
+mt5 ea set <id> sl_atr=2 trail_start_atr=2.5 lots=0.02   # a running EA restarts on the new values
 ```
+
+### Your own EAs (EAS scripts)
+
+MT5 EAs (`.mq5`) cannot run here as they are. Convert one with any AI chat: attach the `.mq5`
+file and [docs/eas.md](docs/eas.md) and ask *"convert this MQL5 EA to EAS"*. The result is an
+`.eas` script (example: [examples/threecandle.eas](examples/threecandle.eas)).
+
+```sh
+mt5 ea check my-ea.eas            # the safety checklist; nothing is imported
+mt5 ea import my-ea.eas           # check, then keep it (~/.config/mt5-rust/scripts, private)
+mt5 ea backtest my-ea --symbol XAUUSD --days 90 --trades
+mt5 ea start my-ea --symbol XAUUSD --lots 0.01 --dry-run --set fast=12
+mt5 ea scripts                    # imported scripts and their inputs
+```
+
+A script runs in a sandbox and can only compute: no files, network, programs, clock or
+imports, with limits on time, memory and size for every call. It never picks the lot size;
+the session enforces `--lots`, `--max-lots`, the daily loss stop, the spread limit and `--live`
+exactly as for built-in EAs, and checks every stop and price before an order is sent. The
+check refuses hidden characters, endless loops and oversized code, and runs the script on
+synthetic data before import. Only the file that passed the check runs: an EA remembers its
+script's SHA-256, and a file edited afterwards is refused. Still, a script decides when to
+trade: backtest it and run it with `--dry-run` before giving it real money.
+
+In the trading screen: ⚙ Settings → EAs, Space starts / stops, Enter opens the EA's settings
+(type a value, Space flips on / off, Enter applies). Turning `dry_run` off on a real account asks
+first and needs `--live`.
 
 `threecandle` is ThreeCandle v3.10–3.12 (gold, H1): three same-colour H1 bars that break the
 last swing or 20-bar range, with EMA50, the 30-day EMA and its slope, and ≥ 1 ATR of movement;
@@ -224,6 +271,9 @@ mt5 daemon stop           # log out
 mt5 --no-daemon account   # one-off login, no session
 ```
 
+- Passwords: in the macOS Keychain (item `mt5-rust`); on Linux, where there is usually no
+  keychain on a server or a Pi, in `~/.config/mt5-rust/accounts/<name>.env` (dir 0700, file 0600).
+  Accounts saved by older versions move into the Keychain the next time they are used.
 - One session per account: `~/.config/mt5-rust/run/<login>@<server>.sock` (dir 0700, socket 0600)
   and `.log` next to it. Several programs and streams can share it at once.
 - `--live` is decided per command, never stored in the session.
@@ -248,10 +298,15 @@ WantedBy=default.target
 
 Any broker that offers the MT5 **WebTerminal** works; the wire protocol is the same everywhere.
 What differs is the host: since 2023 each broker serves its own terminal on its own domain, and
-MetaQuotes publishes server names but not hosts. `mt5` finds them by built-in patterns (Exness,
-HFM), the MetaQuotes demo (`MetaQuotes-Demo`), and a registry of every host it has verified
-(`~/.config/mt5-rust/hosts.json`). For any other broker, copy the "Web Terminal" link from the
-broker's site once: `mt5 probe <link>`.
+MetaQuotes publishes server names but not hosts. `mt5` finds them through the built-in broker list
+([`crates/mt5-client/brokers.json`](crates/mt5-client/brokers.json): Exness, HFM, XM, the MetaQuotes
+demo) and a registry of every host it has verified (`~/.config/mt5-rust/hosts.json`). For any
+other broker, copy the "Web Terminal" link from the broker's site once: `mt5 probe <link>`.
+
+**Add your broker for everyone:** when `mt5 probe` verifies a host that is not in the list yet, it
+prints a link to a prefilled "Add a broker" issue. A host is only added after checking it is on the
+broker's own domain and linked from the broker's website: a login page elsewhere could collect
+passwords.
 
 Handshake verified live on: Exness (build 6230), HF Markets (build 6140), MetaQuotes-Demo (build 6361),
 XM (build 5660; `XMGlobal-MT5 N` → `mt5-N.xm-bz.com`, found via the server picker on `mt5.xm.com`).
@@ -265,11 +320,17 @@ XM (build 5660; `XMGlobal-MT5 N` → `mt5-N.xm-bz.com`, found via the server pic
 | market/pending orders, SL/TP, modify, close, close-all, cancel | verified live (Exness real account, 0.01 lots) |
 | positions / orders kept current from server trade events | verified live |
 | persistent session (daemon), shared by many commands | verified live (Exness + XM side by side) |
-| auto-reconnect after a dropped connection | implemented, not yet seen happen live |
+| auto-reconnect after a dropped connection | verified live (network outage: sessions and EAs resumed on their own) |
+| prebuilt binaries (macOS, Linux x86_64/arm64/armv7) | release workflow + `install.sh` |
+| price alerts on drawn lines | verified live (crossings fire once, then disarm) |
+| EAS scripts: check, import, backtest, dry run | verified live (script ThreeCandle = built-in, trade for trade) |
+| EAS scripts sending real orders | not yet run on a real account |
 
 ## Credits
 
-Protocol layouts were cross-checked against these MIT-licensed projects, which did the original
-reverse engineering: [cloudQuant/pymt5](https://github.com/cloudQuant/pymt5),
+All code here is original (MIT, see LICENSE). While working out the protocol, message layouts were
+cross-checked against these MIT-licensed projects (no code taken from them): [cloudQuant/pymt5](https://github.com/cloudQuant/pymt5),
 [rhamaxv/mt5direct](https://github.com/rhamaxv/mt5direct),
 [neverlock/rustmt5](https://github.com/neverlock/rustmt5).
+Libraries it is built on (Rhai for EAS scripts, ratatui, tokio, rustls and others) are listed in
+the `Cargo.toml` files with their own licenses.

@@ -1,0 +1,83 @@
+# Prebuilt binaries for `install.sh` and `mt5 update`: push a tag `vX.Y.Z` (or run it by hand)
+# and every target below is built, packed as mt5-<target>.tar.gz and attached to the release
+# with SHA256SUMS. Linux builds are static (musl), so one file runs on any distro and on a
+# Raspberry Pi (aarch64: Pi 3/4/5 with 64-bit OS, armv7: 32-bit Raspberry Pi OS).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (must exist)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-14, target: aarch64-apple-darwin }
+          - { os: macos-14, target: x86_64-apple-darwin }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl, zig: true }
+          - { os: ubuntu-24.04, target: aarch64-unknown-linux-musl, zig: true }
+          - { os: ubuntu-24.04, target: armv7-unknown-linux-musleabihf, zig: true }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install zig + cargo-zigbuild
+        if: matrix.zig
+        run: |
+          pip3 install --break-system-packages ziglang==0.13.0
+          cargo install --locked cargo-zigbuild@0.19.8
+      - name: Build
+        env:
+          MT5_RELEASE_TARGET: ${{ matrix.target }}
+        run: |
+          if [ "${{ matrix.zig }}" = "true" ]; then
+            cargo zigbuild --release --locked -p mt5-cli --target ${{ matrix.target }}
+          else
+            cargo build --release --locked -p mt5-cli --target ${{ matrix.target }}
+          fi
+      - name: Pack
+        run: |
+          mkdir -p dist
+          tar -czf dist/mt5-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release mt5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mt5-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum mt5-*.tar.gz > SHA256SUMS && cat SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*

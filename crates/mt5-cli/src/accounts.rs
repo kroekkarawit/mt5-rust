@@ -1,6 +1,11 @@
 //! Named accounts: `mt5 login xm --server "XMGlobal-MT5 8" --login 123` saves
 //! `~/.config/mt5-rust/accounts/xm.env` (0600); `mt5 use xm` makes it the default; `-a xm` picks it
 //! for one command.
+//!
+//! The password goes to the macOS Keychain (item "mt5-rust", account `login@server`, so renaming
+//! a saved account moves nothing); the file then says `MT5_PASSWORD_STORE=keychain`. Accounts
+//! saved before that are moved into the Keychain the next time they are used. Where there is no
+//! Keychain (Linux, a Raspberry Pi) the password stays in the 0600 file.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -59,11 +64,82 @@ pub fn read_env(p: &std::path::Path) -> BTreeMap<String, String> {
     m
 }
 
+/// The OS password store. Every function is a no-op failure where there is none.
+mod keychain {
+    pub const SERVICE: &str = "mt5-rust";
+
+    pub fn key(server: &str, login: u64) -> String {
+        format!("{login}@{server}")
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn set(key: &str, password: &str) -> bool {
+        security_framework::passwords::set_generic_password(SERVICE, key, password.as_bytes()).is_ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn get(key: &str) -> Option<String> {
+        security_framework::passwords::get_generic_password(SERVICE, key).ok().and_then(|b| String::from_utf8(b).ok())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn delete(key: &str) {
+        let _ = security_framework::passwords::delete_generic_password(SERVICE, key);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn set(_: &str, _: &str) -> bool {
+        false
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn get(_: &str) -> Option<String> {
+        None
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn delete(_: &str) {}
+}
+
+/// A saved account's settings with its password filled in from the Keychain. A password still
+/// in the file is moved into the Keychain first (kept in the file if that fails).
+pub fn read_account(name: &str) -> BTreeMap<String, String> {
+    let mut env = read_env(&path(name));
+    let (Some(server), Some(login)) = (env.get("MT5_SERVER").cloned(), env.get("MT5_LOGIN").and_then(|s| s.parse::<u64>().ok())) else { return env };
+    let key = keychain::key(&server, login);
+    match env.get("MT5_PASSWORD").filter(|p| !p.is_empty()).cloned() {
+        Some(pw) => {
+            // read back before dropping it from the file: never lose the only copy
+            if keychain::set(&key, &pw) && keychain::get(&key).as_deref() == Some(pw.as_str()) {
+                let _ = write_file(name, &server, login, None);
+            }
+        }
+        None if env.get("MT5_PASSWORD_STORE").is_some_and(|s| s == "keychain") => {
+            if let Some(pw) = keychain::get(&key) {
+                env.insert("MT5_PASSWORD".into(), pw);
+            }
+        }
+        None => {}
+    }
+    env
+}
+
 pub fn save(name: &str, server: &str, login: u64, password: &str) -> Result<()> {
+    valid_name(name)?;
+    let key = keychain::key(server, login);
+    let in_keychain = keychain::set(&key, password) && keychain::get(&key).as_deref() == Some(password);
+    write_file(name, server, login, (!in_keychain).then_some(password))
+}
+
+/// Write the account file; `password: None` means it is in the Keychain.
+fn write_file(name: &str, server: &str, login: u64, password: Option<&str>) -> Result<()> {
     valid_name(name)?;
     std::fs::create_dir_all(dir())?;
     std::fs::set_permissions(dir(), std::fs::Permissions::from_mode(0o700))?;
-    let body = format!("MT5_SERVER={server}\nMT5_LOGIN={login}\nMT5_PASSWORD={password}\n");
+    let body = match password {
+        Some(pw) => format!("MT5_SERVER={server}\nMT5_LOGIN={login}\nMT5_PASSWORD={pw}\n"),
+        None => format!("MT5_SERVER={server}\nMT5_LOGIN={login}\nMT5_PASSWORD_STORE=keychain\n"),
+    };
     let tmp = dir().join(format!(".{name}.tmp"));
     {
         use std::io::Write;
@@ -94,7 +170,7 @@ pub fn rename(from: &str, to: &str) -> Result<()> {
 /// Server, login and password of a saved account.
 pub fn creds(name: &str) -> Result<crate::Creds> {
     valid_name(name)?;
-    let env = read_env(&path(name));
+    let env = read_account(name);
     Ok(crate::Creds {
         server: env.get("MT5_SERVER").cloned().with_context(|| format!("no saved account {name:?}"))?,
         login: env.get("MT5_LOGIN").and_then(|s| s.parse().ok()).with_context(|| format!("{name}: bad MT5_LOGIN"))?,
@@ -104,6 +180,14 @@ pub fn creds(name: &str) -> Result<crate::Creds> {
 
 pub fn forget(name: &str) -> Result<()> {
     valid_name(name)?;
+    let env = read_env(&path(name));
+    if let (Some(server), Some(login)) = (env.get("MT5_SERVER"), env.get("MT5_LOGIN").and_then(|s| s.parse::<u64>().ok())) {
+        // another saved name for the same account still needs the password
+        let shared = list().iter().any(|a| a.name != name && a.login == login && a.server.eq_ignore_ascii_case(server));
+        if !shared {
+            keychain::delete(&keychain::key(server, login));
+        }
+    }
     std::fs::remove_file(path(name)).with_context(|| format!("no account named {name:?}"))?;
     if current().is_none() {
         let _ = std::fs::remove_file(base().join("current"));

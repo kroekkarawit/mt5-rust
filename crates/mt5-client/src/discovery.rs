@@ -5,7 +5,8 @@
 //! server *names* (about 2,800) but not the hosts, so lookup goes:
 //!
 //! 1. user registry `~/.config/mt5-rust/hosts.json` (every verified hit is saved here)
-//! 2. built-in exact entries and per-broker host patterns
+//! 2. built-in exact entries and per-broker host patterns (`brokers.json` in this crate: the list
+//!    people add their brokers to, since MetaQuotes publishes no hosts to take them from)
 //! 3. generic guesses
 //!
 //! Anything not found can be added once by giving the broker's web-terminal link to [`learn`]
@@ -28,17 +29,68 @@ pub struct Endpoint {
     pub broker: String,
 }
 
-/// Broker prefix (part before the first `-`) → host pattern. `{code}` = lower-cased rest of the name
-/// with spaces removed, `{n}` = trailing number of the name.
-const PATTERNS: &[(&str, &str)] = &[
-    ("Exness", "{code}.exwebterm.com"),
-    ("HFMarketsGlobal", "{code_dash}.webterminal-hfm.com:1951"),
-    ("HFMarkets", "{code_dash}.webterminal-hfm.com:1951"),
-    ("XMGlobal", "mt5-{n}.xm-bz.com"),
-];
+/// The built-in broker list (`brokers.json`).
+#[derive(serde::Deserialize)]
+struct Brokers {
+    /// broker prefix (part before the first `-`) → host pattern. `{code}` = lower-cased rest of
+    /// the name with spaces removed, `{code_dash}` = the same with a dash before its number,
+    /// `{n}` = trailing number of the name
+    patterns: Vec<Pattern>,
+    /// exact server → host
+    servers: BTreeMap<String, String>,
+}
 
-/// Exact server → host entries known to work.
-const KNOWN: &[(&str, &str)] = &[("MetaQuotes-Demo", "web.metatrader.app")];
+#[derive(serde::Deserialize)]
+struct Pattern {
+    broker: String,
+    host: String,
+}
+
+fn brokers() -> &'static Brokers {
+    static B: std::sync::OnceLock<Brokers> = std::sync::OnceLock::new();
+    // checked by a test, so a bad edit fails the build's tests rather than a user's login
+    B.get_or_init(|| serde_json::from_str(include_str!("../brokers.json")).expect("brokers.json"))
+}
+
+/// Built-in candidates for `server` (exact entry first, then the broker's patterns).
+fn builtin(server: &str) -> Vec<String> {
+    let b = brokers();
+    let mut out: Vec<String> = b.servers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(server)).map(|(_, v)| v.clone()).collect();
+    if let Some((broker, code)) = server.split_once('-') {
+        let c = code.to_lowercase().replace(' ', "");
+        // "Live12" -> "live-12", "Demo4" -> "demo-4"
+        let split = c.find(|ch: char| ch.is_ascii_digit()).map(|i| format!("{}-{}", &c[..i], &c[i..])).unwrap_or_else(|| c.clone());
+        let n: String = code.trim().chars().rev().take_while(|ch| ch.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
+        for p in b.patterns.iter().filter(|p| p.broker.eq_ignore_ascii_case(broker)) {
+            if p.host.contains("{n}") {
+                if !n.is_empty() {
+                    out.push(p.host.replace("{n}", &n));
+                }
+                continue;
+            }
+            out.push(p.host.replace("{code_dash}", &split).replace("{code}", &c));
+            out.push(p.host.replace("{code_dash}", &c).replace("{code}", &c));
+        }
+    }
+    out
+}
+
+/// Whether the built-in list already leads to `host` for `server` (if not, it is worth sharing).
+pub fn is_builtin(server: &str, host: &str) -> bool {
+    builtin(server).iter().any(|h| h.eq_ignore_ascii_case(host))
+}
+
+/// A prefilled "Add a broker" issue for a server → host that `mt5 probe` verified.
+pub fn share_url(server: &str, host: &str, broker: &str) -> String {
+    let enc = |s: &str| s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
+    format!(
+        "https://github.com/kroekkarawit/mt5-rust/issues/new?template=broker.yml&title={}&server={}&host={}&broker={}",
+        enc(&format!("Add broker: {server}")),
+        enc(server),
+        enc(host),
+        enc(broker)
+    )
+}
 
 pub const SERVER_DIRECTORY: &str = "https://metatraderweb.app/trade/servers?version=5&all=1";
 
@@ -94,26 +146,9 @@ pub fn candidates(server: &str) -> Vec<String> {
     if let Some(h) = reg.iter().find(|(k, _)| k.eq_ignore_ascii_case(server)).map(|(_, v)| v.clone()) {
         out.push(h);
     }
-    if let Some((_, h)) = KNOWN.iter().find(|(k, _)| k.eq_ignore_ascii_case(server)) {
-        out.push(h.to_string());
-    }
+    out.extend(builtin(server));
     if let Some((broker, code)) = server.split_once('-') {
         let c = code.to_lowercase().replace(' ', "");
-        // "Live12" -> "live-12", "Demo4" -> "demo-4"
-        let split = c.find(|ch: char| ch.is_ascii_digit()).map(|i| format!("{}-{}", &c[..i], &c[i..])).unwrap_or_else(|| c.clone());
-        let n: String = code.trim().chars().rev().take_while(|ch| ch.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
-        for (p, pat) in PATTERNS {
-            if p.eq_ignore_ascii_case(broker) {
-                if pat.contains("{n}") {
-                    if !n.is_empty() {
-                        out.push(pat.replace("{n}", &n));
-                    }
-                    continue;
-                }
-                out.push(pat.replace("{code_dash}", &split).replace("{code}", &c));
-                out.push(pat.replace("{code_dash}", &c).replace("{code}", &c));
-            }
-        }
         let b = broker.to_lowercase();
         out.push(format!("{c}.{b}webterm.com"));
         out.push(format!("{c}.webterminal-{b}.com"));
@@ -187,6 +222,9 @@ pub async fn resolve_server(server: &str) -> Result<Endpoint> {
         return learn(server).await;
     }
     let mut tried = vec![];
+    // a host that answered at all (a page, or an HTTP error status): the network is up
+    let mut answered = false;
+    let remembered = load_registry().into_iter().find(|(k, _)| k.eq_ignore_ascii_case(server)).map(|(_, v)| v);
     for host in candidates(server) {
         match inspect_host(&host).await {
             Ok(ep) if ep.trade_server_demo.eq_ignore_ascii_case(server) || ep.trade_server_real.eq_ignore_ascii_case(server) => {
@@ -194,10 +232,21 @@ pub async fn resolve_server(server: &str) -> Result<Endpoint> {
                 return Ok(ep);
             }
             Ok(ep) => {
+                answered = true;
                 tried.push(format!("{host} (serves {})", ep.trade_server_real));
             }
-            Err(e) => tried.push(format!("{host} ({})", short(&e))),
+            Err(e) => {
+                answered |= matches!(&e, Error::Http(h) if h.is_status()) || matches!(&e, Error::Other(_));
+                tried.push(format!("{host} ({})", short(&e)));
+            }
         }
+    }
+    // nothing answered and this server worked before: the internet (or the broker) is down, not
+    // the address; asking for a probe would send the user after the wrong thing
+    if let (false, Some(host)) = (answered, remembered) {
+        return Err(Error::Other(format!(
+            "cannot reach {server}'s web terminal at {host}: no internet, or the broker is down; it reconnects by itself"
+        )));
     }
     Err(Error::Other(format!(
         "no web terminal found for {server:?}. Open the broker's MT5 WebTerminal link from their website and run `mt5 probe <that URL>` once; it will be remembered. Tried: {}",
@@ -235,6 +284,19 @@ mod tests {
         assert_eq!(candidates("MetaQuotes-Demo")[0], "web.metatrader.app");
         assert_eq!(candidates("XMGlobal-MT5 8")[0], "mt5-8.xm-bz.com");
         assert_eq!(candidates("https://x.broker.com/terminal?a=1"), vec!["x.broker.com"]);
+    }
+    #[test]
+    fn broker_list() {
+        // every entry parses and every pattern uses known placeholders on a real-looking host
+        let b = brokers();
+        assert!(!b.patterns.is_empty());
+        for p in &b.patterns {
+            let rest = p.host.replace("{code_dash}", "").replace("{code}", "").replace("{n}", "");
+            assert!(!rest.contains('{') && !rest.contains('}') && host_from_input(&p.host.replace('{', "").replace('}', "")).is_some(), "bad pattern {}", p.host);
+        }
+        assert!(is_builtin("Exness-MT5Real44", "mt5real44.exwebterm.com"));
+        assert!(!is_builtin("Exness-MT5Real44", "evil.example.com"));
+        assert!(share_url("Foo Bar-Live 3", "a.b.com:443", "Foo & Co").contains("server=Foo%20Bar-Live%203&host=a.b.com%3A443&broker=Foo%20%26%20Co"));
     }
     #[test]
     fn hosts() {

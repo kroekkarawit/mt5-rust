@@ -1,0 +1,39 @@
+name: Add a broker
+description: Your broker's MT5 server works with `mt5 probe <web-terminal link>` but is not in the built-in list.
+title: "Add broker: "
+labels: ["broker"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `mt5 probe <link>` prints a link that fills this form in. Everyone else with this broker then logs in
+        without probing. The host is checked before it is added: it must be on the broker's own domain.
+  - type: input
+    id: server
+    attributes:
+      label: Trade server name
+      description: Exactly as the broker writes it, e.g. `Exness-MT5Real44` or `XMGlobal-MT5 8`
+    validations:
+      required: true
+  - type: input
+    id: host
+    attributes:
+      label: Web terminal host
+      description: What `mt5 probe` printed as `host`, e.g. `mt5real44.exwebterm.com`
+    validations:
+      required: true
+  - type: input
+    id: broker
+    attributes:
+      label: Broker (company)
+  - type: input
+    id: source
+    attributes:
+      label: Where the broker links to it
+      description: A page on the broker's own website with the "Web Terminal" link (so we can check the host is really theirs)
+    validations:
+      required: true
+  - type: input
+    id: country
+    attributes:
+      label: Country / region (optional)

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mt5-proto", "crates/mt5-client", "crates/mt5-ea", "crates/mt5-cli"]
+members = ["crates/mt5-proto", "crates/mt5-client", "crates/mt5-ea", "crates/mt5-cli", "crates/mt5-script"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ rust-version = "1.89"
 mt5-proto = { path = "crates/mt5-proto" }
 mt5-client = { path = "crates/mt5-client" }
 mt5-ea = { path = "crates/mt5-ea" }
+mt5-script = { path = "crates/mt5-script" }
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc", "block-padding"] }
 flate2 = "1"

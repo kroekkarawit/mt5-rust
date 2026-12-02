@@ -84,6 +84,10 @@ fn forward_argv() -> Vec<String> {
                 it.next();
             }
             x if x.starts_with("--password=") || x.starts_with("--env-file=") => {}
+            // the session runs in another directory: hand it script files by full path
+            x if x.ends_with(".eas") && std::path::Path::new(x).is_relative() && std::path::Path::new(x).exists() => {
+                out.push(std::fs::canonicalize(x).map(|p| p.to_string_lossy().into_owned()).unwrap_or(a))
+            }
             _ => out.push(a),
         }
     }
@@ -422,6 +426,7 @@ async fn serve(c: Creds) -> Result<i32> {
 
     let label = crate::alerts::account_label(&st.creds.server, st.creds.login);
     let trades = tokio::spawn(trade_alerts(st.clone(), label.clone()));
+    let prices = tokio::spawn(price_alerts(st.clone(), label.clone()));
     // reconnect in the background so the session is warm when the next command arrives
     let watcher = {
         let st = st.clone();
@@ -489,6 +494,7 @@ async fn serve(c: Creds) -> Result<i32> {
     }
     watcher.abort();
     trades.abort();
+    prices.abort();
     let _ = std::fs::remove_file(&path); // no new commands from here on
     // let an order that is being sent (CLI or EA) finish before the process exits
     let held = tokio::time::timeout(Duration::from_secs(40), st.trade_lock.lock()).await;
@@ -513,6 +519,58 @@ fn fmt_dur(d: Duration) -> String {
 
 /// Follow the account's deals and send open / close / SL / TP / stop-out alerts. After a
 /// reconnect, positions that vanished while offline are looked up in history.
+/// Alerts armed on chart lines (✎ Draw → 🔔 Alert) by this account: watch the price of their
+/// symbols and notify once when it crosses one, then disarm it (like TradingView's "once").
+async fn price_alerts(st: Arc<State>, label: String) {
+    use std::collections::HashMap;
+    let me = format!("{}@{}", st.creds.login, st.creds.server);
+    // last bid per symbol: a cross needs a price on each side of the line
+    let mut last: HashMap<String, f64> = HashMap::new();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Ok(all) = crate::draw::load_all() else { continue };
+        let mine: Vec<(String, crate::draw::Drawing)> = all.into_iter().flat_map(|(sym, v)| v.into_iter().filter(|d| d.alert.as_deref() == Some(me.as_str())).map(move |d| (sym.clone(), d))).collect();
+        last.retain(|s, _| mine.iter().any(|(m, _)| m == s));
+        if mine.is_empty() {
+            continue;
+        }
+        let Some(c) = st.client.read().await.clone().filter(|c| !c.is_closed()) else {
+            last.clear(); // after a gap, start over instead of comparing with a stale price
+            continue;
+        };
+        let mut syms: Vec<&String> = mine.iter().map(|(s, _)| s).collect();
+        syms.dedup();
+        for sym in syms {
+            // subscribes on first use, then answers from the latest tick
+            let Ok(q) = c.quote(sym, Duration::from_secs(5)).await else { continue };
+            let Some(prev) = last.insert(sym.clone(), q.bid) else { continue };
+            for (_, d) in mine.iter().filter(|(s, _)| s == sym) {
+                let Some(level) = d.level_at(q.time_ms / 1000) else { continue };
+                let up = prev < level && q.bid >= level;
+                if !(up || (prev > level && q.bid <= level)) {
+                    continue;
+                }
+                let dg = c.symbol(sym).await.map_or(5, |s| s.digits) as usize;
+                let what = if d.tool == crate::draw::Tool::HLine { "line" } else { "trend line" };
+                crate::alerts::notify(
+                    &label,
+                    "price",
+                    format!("🔔 {sym} {} {level:.dg$}", if up { "crossed up through" } else { "crossed down through" }),
+                    format!("bid {:.dg$} (was {prev:.dg$}) · {what} alert, now off", q.bid),
+                );
+                tracing::info!("price alert: {sym} crossed {level} (bid {} was {prev})", q.bid);
+                // once: disarm it (the chart shows it as a plain line again)
+                let d = d.clone();
+                let _ = crate::draw::update(sym, |v| {
+                    if let Some(x) = v.iter_mut().find(|x| **x == d) {
+                        x.alert = None;
+                    }
+                });
+            }
+        }
+    }
+}
+
 async fn trade_alerts(st: Arc<State>, label: String) {
     use mt5_client::proto::{cmd, records};
     use std::collections::{HashMap, HashSet, VecDeque};

@@ -1,0 +1,12 @@
+{
+  "_readme": "Where each broker serves its MT5 Web Terminal. Built into mt5. To add a broker, open an issue with the 'Add a broker' form (or a pull request): `mt5 probe <the broker's web-terminal link>` prints the line to add. The host must be on the broker's own domain and linked from the broker's own website.",
+  "patterns": [
+    { "broker": "Exness", "host": "{code}.exwebterm.com", "verified": "Exness-MT5Real8, Exness-MT5Real44, Exness-MT5Trial8" },
+    { "broker": "HFMarketsGlobal", "host": "{code_dash}.webterminal-hfm.com:1951", "verified": "HFMarketsGlobal-Live12" },
+    { "broker": "HFMarkets", "host": "{code_dash}.webterminal-hfm.com:1951", "verified": "HFMarkets-Live" },
+    { "broker": "XMGlobal", "host": "mt5-{n}.xm-bz.com", "verified": "XMGlobal-MT5 8" }
+  ],
+  "servers": {
+    "MetaQuotes-Demo": "web.metatrader.app"
+  }
+}

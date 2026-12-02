@@ -1,8 +1,15 @@
 //! `mt5 update` and the "new version available" note printed when the trading screen closes.
 //!
 //! The binary knows the commit it was built from (build.rs). GitHub's compare API says how many
-//! commits `main` has gained since then. The answer is cached for a few hours, so the check costs
-//! one small request now and then, made in the background while the screen is open.
+//! commits `main` (a release download: the latest release) has gained since then. The answer is
+//! cached for a few hours, so the check costs one small request now and then, made in the
+//! background while the screen is open.
+//!
+//! Three ways to update, by how this binary was installed:
+//! - release download (`install.sh`): fetch the newer release for the same target, check its
+//!   SHA-256 against the release's SHA256SUMS, swap the file
+//! - built from a clone (README): `git pull` + `cargo install` from it
+//! - anything else: `cargo install --git`
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,6 +23,8 @@ use crate::{accounts, daemon, Creds};
 pub const REPO: &str = "kroekkarawit/mt5-rust";
 /// Commit this binary was built from ("" if it was built outside a git checkout).
 pub const BUILT: &str = env!("MT5_GIT_SHA");
+/// Target triple of a release download (None: built from source).
+const RELEASE_TARGET: Option<&str> = option_env!("MT5_RELEASE_TARGET");
 const RECHECK: Duration = Duration::from_secs(6 * 3600);
 
 /// "0.1.0 (2b3d898)" for `mt5 --version`.
@@ -61,10 +70,25 @@ fn disabled() -> bool {
     BUILT.is_empty() || std::env::var_os("MT5_NO_UPDATE_CHECK").is_some()
 }
 
-/// Ask GitHub how far `main` is ahead of this build.
+fn http() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder().user_agent("mt5-rust").timeout(Duration::from_secs(60)).build()?)
+}
+
+/// Tag of the newest release.
+async fn latest_release() -> Result<String> {
+    let r = http()?.get(format!("https://api.github.com/repos/{REPO}/releases/latest")).header("Accept", "application/vnd.github+json").send().await?;
+    if !r.status().is_success() {
+        bail!("no release found on GitHub ({})", r.status());
+    }
+    let v: serde_json::Value = r.json().await?;
+    v["tag_name"].as_str().map(String::from).context("release without a tag")
+}
+
+/// Ask GitHub how far `main` (a release download: the latest release) is ahead of this build.
 async fn fetch() -> Result<Status> {
-    let http = reqwest::Client::builder().user_agent("mt5-rust").timeout(Duration::from_secs(8)).build()?;
-    let url = format!("https://api.github.com/repos/{REPO}/compare/{BUILT}...main");
+    let http = http()?;
+    let to = if RELEASE_TARGET.is_some() { latest_release().await? } else { "main".to_string() };
+    let url = format!("https://api.github.com/repos/{REPO}/compare/{BUILT}...{to}");
     let r = http.get(&url).header("Accept", "application/vnd.github+json").send().await?;
     if !r.status().is_success() {
         // e.g. 404: this build's commit was never pushed (a local change)
@@ -150,6 +174,22 @@ pub async fn command(check_only: bool, from_github: bool) -> Result<i32> {
         }
         return Ok(0);
     }
+    if let (Some(target), false) = (RELEASE_TARGET, from_github) {
+        let s = fetch().await?;
+        store(&s);
+        if s.behind == 0 {
+            println!("mt5 {} is already the latest release", version());
+            return Ok(0);
+        }
+        let tag = latest_release().await?;
+        println!("Downloading mt5 {tag} ({target}) …");
+        replace_binary(&tag, target).await?;
+        let _ = std::fs::remove_file(cache_path());
+        let new = Command::new(std::env::current_exe()?).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        println!("\nUpdated: {} → {}", version(), new.trim_start_matches("mt5 "));
+        restart_sessions().await;
+        return Ok(0);
+    }
     if Command::new("cargo").arg("--version").output().is_err() {
         bail!("`mt5 update` builds with cargo, which is not installed: get Rust from https://rustup.rs, then run it again");
     }
@@ -193,6 +233,41 @@ pub async fn command(check_only: bool, from_github: bool) -> Result<i32> {
     println!("\nUpdated: {} → {}", version(), new.trim_start_matches("mt5 "));
     restart_sessions().await;
     Ok(0)
+}
+
+/// Download release `tag` for `target`, check it against the release's SHA256SUMS and swap it in
+/// for the running binary (a rename: running processes keep the old file until they restart).
+async fn replace_binary(tag: &str, target: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let base = format!("https://github.com/{REPO}/releases/download/{tag}");
+    let asset = format!("mt5-{target}.tar.gz");
+    let get = |url: String| async move {
+        let r = http()?.get(&url).send().await?;
+        if !r.status().is_success() {
+            bail!("{url}: {}", r.status());
+        }
+        Ok::<_, anyhow::Error>(r.bytes().await?)
+    };
+    let sums = String::from_utf8_lossy(&get(format!("{base}/SHA256SUMS")).await?).to_string();
+    let want = sums.lines().find_map(|l| l.strip_suffix(asset.as_str()).map(|h| h.trim().to_lowercase())).with_context(|| format!("{asset} is not in the release's SHA256SUMS"))?;
+    let data = get(format!("{base}/{asset}")).await?;
+    let got = Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    if got != want {
+        bail!("checksum mismatch for {asset}: expected {want}, got {got}; nothing was changed");
+    }
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let dir = exe.parent().context("binary without a directory")?;
+    let work = dir.join(format!(".mt5-update-{}", std::process::id()));
+    std::fs::create_dir_all(&work).with_context(|| format!("cannot write to {}", dir.display()))?;
+    let result = (|| {
+        std::fs::write(work.join(&asset), &data)?;
+        run(Command::new("tar").arg("-xzf").arg(work.join(&asset)).arg("-C").arg(&work), "tar")?;
+        let new = work.join("mt5");
+        std::fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        std::fs::rename(&new, &exe).with_context(|| format!("cannot replace {}", exe.display()))
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    result
 }
 
 /// Background sessions keep running the old binary: restart them (EAs resume by themselves).

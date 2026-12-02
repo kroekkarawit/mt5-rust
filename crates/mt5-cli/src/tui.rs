@@ -17,6 +17,7 @@ use ratatui::Frame;
 use serde_json::Value;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
+use crate::draw::{self, Tool};
 use crate::{accounts, alerts, daemon, human, ta, Creds};
 
 /// Why the screen closed.
@@ -33,6 +34,7 @@ const TF_SECS: [i64; 9] = [60, 300, 900, 1800, 3600, 14400, 86400, 0, 0]; // W1/
 const LOAD: usize = 800;
 /// Horizontal zoom levels: (screen cells per candle, bars per candle). Zooming out makes the
 /// candles thinner, down to one line per candle; bars are never merged (switch timeframe for more history).
+/// (Drawings and the chart geometry assume one bar per column; merging bars would need them changed.)
 const ZOOMS: [(u16, usize); 5] = [(6, 1), (4, 1), (3, 1), (2, 1), (1, 1)];
 const ZOOM_DEFAULT: usize = 3;
 const DEFAULT_WATCH: [&str; 7] = ["XAUUSD", "GOLD", "EURUSD", "GBPUSD", "USDJPY", "BTCUSD", "US30"];
@@ -48,6 +50,8 @@ struct Bar {
     h: f64,
     l: f64,
     c: f64,
+    /// tick volume (MT5 has no real volume for CFDs)
+    v: f64,
 }
 
 /// What the screen remembers per account between runs (`~/.config/mt5-rust/view/<account>.json`).
@@ -64,7 +68,23 @@ struct View {
     tab: Option<usize>,
     watch: Vec<String>,
     crosshair: Option<bool>,
+    /// Settings → Chart → SHOW: ask line, trades from history, candle countdown
+    show_ask: Option<bool>,
+    show_trades: Option<bool>,
+    show_countdown: Option<bool>,
+    show_volume: Option<bool>,
+    /// index into STYLE_NAMES
+    chart_style: Option<usize>,
 }
+
+/// Settings → Chart → SHOW, in order (index into `App::show`).
+const SHOW_NAMES: [&str; 4] = ["Bid and Ask lines (bid white, ask red)", "Trades of the last 30 days (▲ buy blue, ▼ sell red)", "Time left on the candle, under the price", "Tick volume, at the bottom of the chart"];
+const SHOW_ASK: usize = 0;
+const SHOW_TRADES: usize = 1;
+const SHOW_COUNTDOWN: usize = 2;
+const SHOW_VOLUME: usize = 3;
+/// Colour of a buy deal's arrow.
+const BUY_ARROW: Color = Color::Rgb(70, 140, 255);
 
 const OVERLAYS: [Overlay; 4] = [Overlay::None, Overlay::Sma, Overlay::Ema, Overlay::Bands];
 const OSCS: [Osc; 4] = [Osc::None, Osc::Rsi, Osc::Macd, Osc::Atr];
@@ -118,6 +138,8 @@ enum Msg {
     Info(String),
     /// an EA was started or stopped: (message, ok)
     EaDone(String, bool),
+    /// `ea inputs`: the EA's id and its changeable settings
+    EaInputs(String, Vec<Value>),
     /// connecting an alert channel: a step, then the result
     /// token accepted and saved; still waiting for Start
     AlertTelegramSaved(alerts::Telegram),
@@ -153,6 +175,54 @@ enum Hit {
     SettingsTab(usize),
     /// the gear at the top right
     Gear,
+    /// "✎ Draw" in the chart's title
+    Draw,
+    /// a row of the Draw menu
+    DrawMenu { offset: usize },
+}
+
+/// A horizontal line across the chart: price, colour, character, tag on its left.
+type PriceLine = (f64, Color, char, String);
+
+/// Colour of the chart drawings.
+const PEN: Color = Color::Rgb(90, 150, 255);
+
+/// Placing a drawing: the tool, its first point once set, and the screen cell being pointed at
+/// (by the mouse, or moved with the arrow keys).
+#[derive(Clone, Copy)]
+struct Pen {
+    tool: Tool,
+    first: Option<draw::Pt>,
+    at: Option<(u16, u16)>,
+}
+
+/// Rows of the Draw menu: the tools, the eraser, a gap, then undo and remove-all.
+const ROW_MOVE: usize = Tool::ALL.len();
+const ROW_ALERT: usize = ROW_MOVE + 1;
+const ROW_ERASER: usize = ROW_ALERT + 1;
+const ROW_GAP: usize = ROW_ERASER + 1;
+const ROW_UNDO: usize = ROW_GAP + 1;
+const ROW_CLEAR: usize = ROW_GAP + 2;
+const DRAW_ROWS: usize = ROW_CLEAR + 1;
+/// Colour of the drawing the eraser is on.
+const ERASE: Color = Color::Rgb(255, 80, 80);
+/// Colour of the drawing the alert tool is on, and of armed alerts.
+const ALERT: Color = Color::Rgb(255, 150, 40);
+/// Colour of the drawing the move tool is on, or carrying.
+const MOVING: Color = Color::Rgb(255, 196, 60);
+
+/// A drawing picked up by the move tool: where it was, and how far it has been moved.
+#[derive(Clone)]
+struct Grab {
+    idx: usize,
+    orig: draw::Drawing,
+    /// the list before the move, put back on Esc
+    list: Vec<draw::Drawing>,
+    /// the mouse cell it was picked up at (None: moved with keys)
+    from: Option<(u16, u16)>,
+    /// bars sideways and price up
+    dk: i64,
+    dp: f64,
 }
 
 /// What the text box in the settings is asking for.
@@ -163,8 +233,28 @@ enum Ask {
     DisconnectWait,
 }
 
+/// One EA's settings in the form: what `ea inputs` gave, and what is typed.
+struct EaForm {
+    id: String,
+    /// (key, label, kind, min, max, value as sent back, value first shown)
+    rows: Vec<(String, String, String, f64, f64, String, String)>,
+    sel: usize,
+    /// typing into a row replaces what it showed
+    touched: bool,
+}
+
 /// Tabs of the settings popup.
 const SETTINGS_TABS: [&str; 3] = ["Chart", "EAs", "Alerts"];
+/// How the price is drawn (Settings → Chart → CHART TYPE).
+#[derive(Clone, Copy, PartialEq, Default)]
+enum ChartKind {
+    #[default]
+    Candles,
+    HeikinAshi,
+    Bars,
+    Line,
+}
+const STYLE_NAMES: [(ChartKind, &str); 4] = [(ChartKind::Candles, "Candles"), (ChartKind::HeikinAshi, "Heikin Ashi"), (ChartKind::Bars, "Bars (OHLC)"), (ChartKind::Line, "Line (close)")];
 const OVERLAY_NAMES: [(Overlay, &str); 4] = [(Overlay::None, "no overlay"), (Overlay::Sma, "MA 20 / 50"), (Overlay::Ema, "EMA 20 / 50"), (Overlay::Bands, "Bollinger Bands 20")];
 const OSC_NAMES: [(Osc, &str); 4] = [(Osc::None, "no oscillator"), (Osc::Rsi, "RSI 14"), (Osc::Macd, "MACD 12 26 9"), (Osc::Atr, "ATR 14")];
 
@@ -197,6 +287,39 @@ struct App {
     ruler_a: Option<(i64, f64)>,
     ruler_b: Option<(i64, f64)>,
     drag_from: Option<(u16, u16)>,
+    /// the Draw menu is open, on this row
+    draw_menu: Option<usize>,
+    pen: Option<Pen>,
+    /// this symbol's drawings (`drawings_for` says which symbol they were loaded for)
+    drawings: Vec<draw::Drawing>,
+    drawings_for: String,
+    /// drawings.json's time when they were loaded (another window may change it)
+    drawings_seen: Option<std::time::SystemTime>,
+    /// "Remove all" was picked once: the second pick removes
+    clear_armed: bool,
+    /// the eraser or the move tool is on, over drawing `pick_target` (index into `drawings`)
+    erasing: bool,
+    /// with `erasing`: the alert tool, which picks drawings the same way but arms / disarms a
+    /// price alert on the one clicked instead of removing it
+    alerting: bool,
+    moving: bool,
+    /// Settings → Chart → SHOW switches (SHOW_ASK, SHOW_TRADES, SHOW_COUNTDOWN)
+    show: [bool; 4],
+    style: ChartKind,
+    /// server clock minus this machine's, from the ticks (bar times are server time)
+    server_off: Option<i64>,
+    grab: Option<Grab>,
+    pick_target: Option<usize>,
+    /// this symbol's drawings before each change, for Undo (newest last)
+    undo: Vec<Vec<draw::Drawing>>,
+    /// screen cell → drawing it shows (index into `drawings`), for a right-click to remove it
+    drawn: std::cell::RefCell<std::collections::HashMap<(u16, u16), usize>>,
+    /// chart rows of this frame's position lines that can be dragged: (row, ticket, which)
+    grips: std::cell::RefCell<Vec<(u16, i64, Grip)>>,
+    /// a position line being dragged to a new price
+    sltp_drag: Option<SlTpDrag>,
+    /// where "✎ Draw" is, to open the menu under it
+    draw_btn: std::cell::Cell<Rect>,
     /// panning the chart with the mouse: (column where the drag started, scroll at that moment)
     pan_from: Option<(u16, usize)>,
     /// chart geometry from the last draw, to turn screen cells into bars and prices
@@ -250,6 +373,8 @@ struct App {
     settings_state: TableState,
     /// text box over the settings: (what, typed so far)
     ask: Option<(Ask, String)>,
+    /// Settings → EAs → Enter: an EA's settings being changed
+    ea_form: Option<EaForm>,
     /// a channel is being connected (Telegram waits for Start): the step to show
     alert_busy: Option<String>,
     /// last saved view (to write only on change)
@@ -272,7 +397,14 @@ fn bars_from(v: &Value) -> Vec<Bar> {
     v.as_array()
         .map(|a| {
             a.iter()
-                .filter_map(|b| Some(Bar { t: b.get("time")?.as_i64()?, o: b.get("open")?.as_f64()?, h: b.get("high")?.as_f64()?, l: b.get("low")?.as_f64()?, c: b.get("close")?.as_f64()? }))
+                .filter_map(|b| Some(Bar {
+                    t: b.get("time")?.as_i64()?,
+                    o: b.get("open")?.as_f64()?,
+                    h: b.get("high")?.as_f64()?,
+                    l: b.get("low")?.as_f64()?,
+                    c: b.get("close")?.as_f64()?,
+                    v: b.get("tick_volume").and_then(Value::as_f64).unwrap_or(0.0),
+                }))
                 .collect()
         })
         .unwrap_or_default()
@@ -613,6 +745,11 @@ impl App {
             lots: Some(self.lots),
             tab: Some(self.tab),
             crosshair: Some(self.cross_on),
+            show_ask: Some(self.show[SHOW_ASK]),
+            show_trades: Some(self.show[SHOW_TRADES]),
+            show_countdown: Some(self.show[SHOW_COUNTDOWN]),
+            show_volume: Some(self.show[SHOW_VOLUME]),
+            chart_style: STYLE_NAMES.iter().position(|(s, _)| *s == self.style),
             watch: self.watch.iter().map(|w| w.name.clone()).collect(),
         }
     }
@@ -710,8 +847,14 @@ impl App {
                     }
                 }
             }
-            Msg::Summary(v) => {
+            Msg::Summary(mut v) => {
                 self.summary_busy = false;
+                // snapshot tests only: a made-up position to draw and drag (nothing is sent)
+                if let Some(fake) = std::env::var("MT5_TUI_SNAPSHOT_POSITION").ok().filter(|_| std::env::var_os("MT5_TUI_SNAPSHOT").is_some()).and_then(|j| serde_json::from_str::<Value>(&j).ok()) {
+                    if let Some(a) = v.get_mut("positions").and_then(Value::as_array_mut) {
+                        a.push(fake);
+                    }
+                }
                 // keep the highlight on the same ticket when rows come and go
                 let key = |l: &[Value], i: Option<usize>| i.and_then(|i| l.get(i)).and_then(|x| x["ticket"].as_i64());
                 let list = |s: &Option<Value>, k: &str| s.as_ref().and_then(|s| s.get(k)).and_then(Value::as_array).cloned().unwrap_or_default();
@@ -773,6 +916,9 @@ impl App {
                     w.bid = bid;
                     w.ask = ask;
                 }
+                if let Some(ms) = v.get("time_ms").and_then(Value::as_i64).filter(|ms| *ms > 0) {
+                    self.server_off = Some(ms / 1000 - crate::now());
+                }
                 if sym == self.symbol && bid > 0.0 {
                     let t = v.get("time_ms").and_then(Value::as_i64).unwrap_or(0) / 1000;
                     let secs = TF_SECS[self.tf];
@@ -782,8 +928,9 @@ impl App {
                             last.h = last.h.max(bid);
                             last.l = last.l.min(bid);
                             last.c = bid;
+                            last.v += 1.0;
                         } else if bucket > last.t {
-                            self.bars.push(Bar { t: bucket, o: bid, h: bid, l: bid, c: bid });
+                            self.bars.push(Bar { t: bucket, o: bid, h: bid, l: bid, c: bid, v: 1.0 });
                             if self.scroll > 0 {
                                 self.scroll += 1;
                             }
@@ -825,6 +972,27 @@ impl App {
                 self.alert_busy = None;
                 self.info(format!("✗ {e}"), true);
             }
+            Msg::EaInputs(id, list) => {
+                let val = |v: &Value| match v {
+                    Value::Bool(b) => if *b { "on".into() } else { "off".into() },
+                    Value::Number(n) => n.to_string(),
+                    _ => String::new(),
+                };
+                let rows = list
+                    .iter()
+                    .map(|i| {
+                        let v = val(&i["value"]);
+                        // an enum carries its options in the kind: "enum:a|b|c"
+                        let kind = match (i["type"].as_str().unwrap_or(""), i["options"].as_array()) {
+                            ("enum", Some(o)) => format!("enum:{}", o.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("|")),
+                            (k, _) => k.to_string(),
+                        };
+                        let v = if let Value::String(x) = &i["value"] { x.clone() } else { v };
+                        (i["key"].as_str().unwrap_or("").into(), i["label"].as_str().unwrap_or("").into(), kind, i["min"].as_f64().unwrap_or(0.0), i["max"].as_f64().unwrap_or(0.0), v.clone(), v)
+                    })
+                    .collect();
+                self.ea_form = Some(EaForm { id, rows, sel: 0, touched: false });
+            }
             Msg::EaDone(t, ok) => {
                 self.info(t, !ok);
                 self.refresh_eas();
@@ -843,13 +1011,89 @@ impl App {
         if matches!(kind, MouseEventKind::Moved) {
             self.hover(x, y);
         }
-        if self.ticket.is_some() || self.confirm.is_some() || self.edit.is_some() || self.ask.is_some() {
+        if self.ticket.is_some() || self.confirm.is_some() || self.edit.is_some() || self.ask.is_some() || self.ea_form.is_some() || self.too_small.get() {
+            return;
+        }
+        if self.sltp_mouse(kind, x, y) {
             return;
         }
         if kind == MouseEventKind::Down(crossterm::event::MouseButton::Left) && self.click(x, y) {
             return;
         }
-        if self.accts.is_some() || self.settings.is_some() {
+        if self.accts.is_some() || self.settings.is_some() || self.draw_menu.is_some() {
+            return;
+        }
+        if kind == MouseEventKind::Down(crossterm::event::MouseButton::Right) && self.pen.is_none() {
+            if let Some(i) = self.drawing_near(x, y) {
+                self.erase(i);
+            }
+            return;
+        }
+        if self.moving {
+            use crossterm::event::MouseButton::Left;
+            let (inside, per, rowp) = {
+                let g = self.geom.borrow();
+                (g.as_ref().is_some_and(|g| g.contains(x, y)), g.as_ref().map_or(1, |g| g.per.max(1)), g.as_ref().map(|g| (g.price_at(y), g.plot.x)))
+            };
+            match (kind, self.grab.is_some()) {
+                (MouseEventKind::Moved | MouseEventKind::Drag(_), true) => {
+                    if let (Some(gr), Some((py, _))) = (self.grab.as_mut(), rowp.filter(|_| inside)) {
+                        if let Some((fx, fy)) = gr.from {
+                            let p0 = self.geom.borrow().as_ref().map_or(py, |g| g.price_at(fy));
+                            gr.dk = ((x as i64 - fx as i64) as f64 / per as f64).round() as i64;
+                            gr.dp = py - p0;
+                        }
+                    }
+                    self.grab_update();
+                }
+                (MouseEventKind::Moved, false) => self.pick_target = self.drawing_near(x, y),
+                (MouseEventKind::Down(Left), false) => {
+                    if let Some(i) = self.drawing_near(x, y) {
+                        self.grab_start(i, Some((x, y)));
+                    }
+                }
+                // a second click puts it down; so does letting go after dragging it
+                (MouseEventKind::Down(Left), true) => self.grab_end(true),
+                (MouseEventKind::Up(Left), true) => {
+                    if self.grab.as_ref().is_some_and(|g| g.dk != 0 || g.dp != 0.0) {
+                        self.grab_end(true);
+                    }
+                }
+                (MouseEventKind::ScrollUp, _) => self.zoom = self.zoom.saturating_sub(1),
+                (MouseEventKind::ScrollDown, _) => self.zoom = (self.zoom + 1).min(ZOOMS.len() - 1),
+                _ => {}
+            }
+            return;
+        }
+        if self.erasing {
+            match kind {
+                MouseEventKind::Moved | MouseEventKind::Drag(_) => self.pick_target = self.drawing_near(x, y),
+                MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                    if let Some(i) = self.drawing_near(x, y) {
+                        self.pick_act(i);
+                    }
+                }
+                MouseEventKind::ScrollUp => self.zoom = self.zoom.saturating_sub(1),
+                MouseEventKind::ScrollDown => self.zoom = (self.zoom + 1).min(ZOOMS.len() - 1),
+                _ => {}
+            }
+            return;
+        }
+        if self.pen.is_some() && !matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown | MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight) {
+            let at = self.geom.borrow().as_ref().filter(|g| g.contains(x, y)).map(|g| (g.snap_x(x), y));
+            if self.cross_on && matches!(kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) {
+                self.cross = at.map(|_| (x, y));
+            }
+            if let (Some(at), Some(p)) = (at, self.pen.as_mut()) {
+                match kind {
+                    MouseEventKind::Moved | MouseEventKind::Drag(_) => p.at = Some(at),
+                    MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
+                        p.at = Some(at);
+                        self.pen_place();
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
         let (inside, pt, per, width) = {
@@ -906,6 +1150,310 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------- drawings
+
+    /// Apply a change to this symbol's drawings on disk and take the result; false (and a
+    /// message) if the file could not be read or written.
+    fn change_drawings(&mut self, change: impl FnOnce(&mut Vec<draw::Drawing>)) -> bool {
+        match draw::update(&self.drawings_for, change) {
+            Ok(list) => {
+                if list != self.drawings {
+                    self.undo.push(std::mem::replace(&mut self.drawings, list));
+                    if self.undo.len() > 100 {
+                        self.undo.remove(0);
+                    }
+                }
+                true
+            }
+            Err(e) => {
+                self.info(format!("drawings: {e:#}"), true);
+                false
+            }
+        }
+    }
+
+    /// Put back the drawings as they were before the last change (drawn, erased or cleared).
+    fn undo_drawings(&mut self) {
+        let Some(prev) = self.undo.pop() else {
+            self.info("nothing to undo", true);
+            return;
+        };
+        match draw::update(&self.drawings_for, |v| *v = prev) {
+            Ok(list) => {
+                self.drawings = list;
+                self.pick_target = None;
+                self.info(format!("undone ({} drawing{} on {})", self.drawings.len(), if self.drawings.len() == 1 { "" } else { "s" }, self.symbol), false);
+            }
+            Err(e) => self.info(format!("drawings: {e:#}"), true),
+        }
+    }
+
+    /// Remove drawing `i` (the eraser, a right-click).
+    fn erase(&mut self, i: usize) {
+        let Some(d) = self.drawings.get(i).cloned() else { return };
+        if self.change_drawings(|v| {
+            if let Some(k) = v.iter().position(|x| *x == d) {
+                v.remove(k);
+            }
+        }) {
+            self.pick_target = None;
+            self.info(format!("erased the {} · u undoes", d.tool.name().to_lowercase()), false);
+        }
+    }
+
+    /// The drawing under a cell, or right next to it (a one-dot line is hard to hit exactly).
+    fn drawing_near(&self, x: u16, y: u16) -> Option<usize> {
+        let drawn = self.drawn.borrow();
+        let exact = drawn.get(&(x, y)).copied();
+        exact
+            .or_else(|| {
+                [(-1i32, 0i32), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+                    .iter()
+                    .find_map(|(dx, dy)| drawn.get(&((x as i32 + dx).max(0) as u16, (y as i32 + dy).max(0) as u16)).copied())
+            })
+            .filter(|i| *i < self.drawings.len())
+    }
+
+    /// `t` moved `dk` bars along the loaded bars (counting on in bars past the newest one).
+    fn shift_time(&self, t: i64, dk: i64) -> i64 {
+        let bars = &self.bars;
+        let n = bars.len() as i64;
+        if dk == 0 || n == 0 {
+            return t;
+        }
+        let step = self.geom.borrow().as_ref().map_or(60, |g| g.step.max(1));
+        let k = bars.partition_point(|b| b.t <= t) as i64 - 1;
+        if k < 0 {
+            return t.saturating_add(dk.saturating_mul(step));
+        }
+        let j = if k == n - 1 { k + (t - bars[k as usize].t) / step } else { k } + dk;
+        if j < 0 {
+            bars[0].t + j * step
+        } else if j < n {
+            bars[j as usize].t
+        } else {
+            bars[n as usize - 1].t + (j - n + 1) * step
+        }
+    }
+
+    /// Show the carried drawing at its new place (saved when it is put down).
+    fn grab_update(&mut self) {
+        let Some(g) = self.grab.clone() else { return };
+        let mv = |(t, p): draw::Pt| (self.shift_time(t, g.dk), p + g.dp);
+        let d = draw::Drawing { a: mv(g.orig.a), b: g.orig.b.map(mv), ..g.orig.clone() };
+        if let Some(x) = self.drawings.get_mut(g.idx) {
+            *x = d;
+        }
+    }
+
+    /// Put the carried drawing down where it is (Esc: back where it was).
+    fn grab_end(&mut self, keep: bool) {
+        let Some(g) = self.grab.take() else { return };
+        let moved = self.drawings.get(g.idx).cloned();
+        self.drawings = g.list;
+        let Some(moved) = moved.filter(|m| keep && *m != g.orig) else { return };
+        let k = 10f64.powi(self.digits as i32);
+        let round = |(t, p): draw::Pt| (t, (p * k).round() / k);
+        let moved = draw::Drawing { a: round(moved.a), b: moved.b.map(round), ..moved };
+        let orig = g.orig;
+        if self.change_drawings(|v| {
+            if let Some(i) = v.iter().position(|x| *x == orig) {
+                v[i] = moved;
+            }
+        }) {
+            self.info("moved · u undoes", false);
+        }
+    }
+
+    /// Pick up drawing `i` (from the mouse at `from`, or with the keys).
+    fn grab_start(&mut self, i: usize, from: Option<(u16, u16)>) {
+        let Some(orig) = self.drawings.get(i).cloned() else { return };
+        self.grab = Some(Grab { idx: i, orig, list: self.drawings.clone(), from, dk: 0, dp: 0.0 });
+        self.pick_target = Some(i);
+    }
+
+    /// The eraser's click: remove drawing `i`, or with the alert tool arm / disarm its alert.
+    fn pick_act(&mut self, i: usize) {
+        if !self.alerting {
+            self.erase(i);
+            if self.drawings.is_empty() {
+                self.erasing = false;
+            }
+            return;
+        }
+        let Some(d) = self.drawings.get(i).cloned() else { return };
+        if !d.alertable() {
+            self.info("alerts go on horizontal and trend lines", true);
+            return;
+        }
+        let me = format!("{}@{}", self.creds.login, self.creds.server);
+        let arm = d.alert.as_deref() != Some(me.as_str());
+        let label = match d.tool {
+            Tool::HLine => fmt_px(d.a.1, self.digits),
+            _ => "the trend line".into(),
+        };
+        if self.change_drawings(|v| {
+            if let Some(x) = v.iter_mut().find(|x| **x == d) {
+                x.alert = arm.then(|| me.clone());
+            }
+        }) {
+            let how = if alerts::load().any_channel_on() { "" } else { " (no alert channel is on: ⚙ Settings → Alerts)" };
+            self.info(if arm { format!("🔔 alert armed: {} crossing {label} · notifies once{how}", self.symbol) } else { format!("alert on {label} disarmed") }, false);
+        }
+    }
+
+    /// Leave the eraser / move tool (a carried drawing goes back).
+    fn pick_off(&mut self) {
+        self.grab_end(false);
+        self.erasing = false;
+        self.moving = false;
+        self.pick_target = None;
+    }
+
+    /// The eraser with keys: ←/→ (or Tab) step through the drawings.
+    fn pick_step(&mut self, dir: isize) {
+        let n = self.drawings.len();
+        if n == 0 {
+            return;
+        }
+        self.pick_target = Some(match self.pick_target {
+            Some(i) => (i as isize + dir).rem_euclid(n as isize) as usize,
+            None if dir < 0 => n - 1,
+            None => 0,
+        });
+    }
+
+    /// Next row of the Draw menu from `i` going `dir`, over the gap between tools and actions.
+    fn draw_menu_step(i: usize, dir: isize) -> usize {
+        let j = (i as isize + dir).clamp(0, DRAW_ROWS as isize - 1) as usize;
+        if j == ROW_GAP {
+            (j as isize + dir).clamp(0, DRAW_ROWS as isize - 1) as usize
+        } else {
+            j
+        }
+    }
+
+    /// Enter / click on row `i` of the Draw menu: pick a tool, or remove drawings.
+    fn draw_pick(&mut self, i: usize) {
+        self.draw_menu = None;
+        if let Some(&tool) = Tool::ALL.get(i) {
+            // start at the middle of the chart, on a candle
+            let at = self.geom.borrow().as_ref().map(|g| (g.snap_x(g.plot.x + g.plot.width / 2), g.plot.y + g.plot.height / 2));
+            self.pen = Some(Pen { tool, first: None, at });
+            let how = if tool.sized() {
+                "click the centre, then where its edge goes (the centre again: standard size)"
+            } else if tool.points() == 2 {
+                "click the first point, then the second"
+            } else {
+                "click where it goes"
+            };
+            self.info(format!("{}: {how} (or move with ←→↑↓, Enter to place) · Esc cancels", tool.name()), false);
+        } else if i == ROW_MOVE {
+            if self.drawings.is_empty() {
+                self.info("no drawing on this symbol", true);
+                return;
+            }
+            self.moving = true;
+            self.pick_target = None;
+        } else if i == ROW_ALERT {
+            if !self.drawings.iter().any(|d| d.alertable()) {
+                self.info("draw a horizontal or trend line first: alerts go on lines", true);
+                return;
+            }
+            self.erasing = true;
+            self.alerting = true;
+            self.pick_target = None;
+            self.info("alert: click a horizontal or trend line to arm / disarm it · Esc done", false);
+        } else if i == ROW_ERASER {
+            if self.drawings.is_empty() {
+                self.info("no drawing on this symbol", true);
+                return;
+            }
+            self.alerting = false;
+            self.erasing = true;
+            self.pick_target = None;
+            self.info("eraser: click a drawing to remove it (or ←→ to pick one, Enter) · u undo · Esc done", false);
+        } else if i == ROW_UNDO {
+            self.undo_drawings();
+        } else if i == ROW_CLEAR {
+            let n = self.drawings.len();
+            if n == 0 {
+                self.info("no drawing on this symbol", true);
+                return;
+            }
+            if !std::mem::take(&mut self.clear_armed) {
+                self.clear_armed = true;
+                self.draw_menu = Some(i);
+                return;
+            }
+            if !self.change_drawings(|v| v.clear()) {
+                return;
+            }
+            self.info(format!("removed {n} drawing{} from {}", if n == 1 { "" } else { "s" }, self.symbol), false);
+        }
+    }
+
+    /// Move the pen's point with the arrow keys: a candle at a time sideways, a row up or down
+    /// (five with Shift).
+    fn pen_move(&mut self, code: KeyCode, fast: bool) {
+        let at = {
+            let g = self.geom.borrow();
+            let Some(g) = g.as_ref() else { return };
+            let (mut x, mut y) = self.pen.and_then(|p| p.at).filter(|&(x, y)| g.contains(x, y)).unwrap_or((g.plot.x + g.plot.width / 2, g.plot.y + g.plot.height / 2));
+            let n = if fast { 5 } else { 1 };
+            match code {
+                KeyCode::Left => x = x.saturating_sub(g.per * n),
+                KeyCode::Right => x = x.saturating_add(g.per * n),
+                KeyCode::Up => y = y.saturating_sub(n),
+                KeyCode::Down => y = y.saturating_add(n),
+                _ => {}
+            }
+            (g.snap_x(x), y.clamp(g.plot.y, g.plot.y + g.plot.height - 1))
+        };
+        if let Some(p) = self.pen.as_mut() {
+            p.at = Some(at);
+        }
+    }
+
+    /// Fix the pen's point: the first of a line, or the drawing itself.
+    fn pen_place(&mut self) {
+        let Some(pen) = self.pen else { return };
+        if pen.at.is_none() {
+            // picked before the chart was drawn: show the dot first
+            self.pen_move(KeyCode::Null, false);
+            return;
+        }
+        let pt = {
+            let g = self.geom.borrow();
+            pen.at.and_then(|(x, y)| g.as_ref().filter(|g| g.contains(x, y)).and_then(|g| g.point_any(x, y)))
+        };
+        let Some((t, px)) = pt else { return };
+        // on the symbol's price grid, as it is shown on the axis
+        let k = 10f64.powi(self.digits as i32);
+        let pt = (t, (px * k).round() / k);
+        if pen.tool.points() == 2 && pen.first.is_none() {
+            self.pen = Some(Pen { first: Some(pt), ..pen });
+            self.info(format!("{}: now the second point · Esc cancels", pen.tool.name()), false);
+            return;
+        }
+        let same = pen.first.is_some_and(|a| a == pt);
+        if same && !pen.tool.sized() {
+            self.info("the second point is the first one: move it somewhere else", true);
+            return;
+        }
+        let d = match pen.first {
+            // a circle or triangle sized on its own centre: the standard size
+            Some(a) if same => draw::Drawing::new(pen.tool, a, None),
+            Some(a) => draw::Drawing::new(pen.tool, a, Some(pt)),
+            None => draw::Drawing::new(pen.tool, pt, None),
+        };
+        self.pen = None;
+        if !self.change_drawings(|v| v.push(d)) {
+            return;
+        }
+        self.info(format!("{} drawn · u undoes", pen.tool.name().to_lowercase()), false);
+    }
+
     fn open_settings(&mut self, tab: usize) {
         self.alerts = alerts::load(); // `mt5 alert` may have changed it
         self.settings = Some(tab);
@@ -918,17 +1466,23 @@ impl App {
     /// Rows of the open settings tab: `Some(item)` can be picked, `None` is a heading or a gap.
     /// Items count through the groups in order (overlays then oscillators; channels then events).
     fn settings_rows(&self) -> Vec<Option<usize>> {
-        let grouped = |a: usize, b: usize| -> Vec<Option<usize>> {
+        // a heading, its items, a gap and the next heading, …
+        let grouped = |sizes: &[usize]| -> Vec<Option<usize>> {
             let mut v = vec![None];
-            v.extend((0..a).map(Some));
-            v.extend([None, None]);
-            v.extend((a..a + b).map(Some));
+            let mut at = 0;
+            for (i, n) in sizes.iter().enumerate() {
+                if i > 0 {
+                    v.extend([None, None]);
+                }
+                v.extend((at..at + n).map(Some));
+                at += n;
+            }
             v
         };
         match self.settings {
-            Some(0) => grouped(OVERLAY_NAMES.len(), OSC_NAMES.len()),
+            Some(0) => grouped(&[STYLE_NAMES.len(), OVERLAY_NAMES.len(), OSC_NAMES.len(), SHOW_NAMES.len()]),
             Some(1) => (0..self.eas.len()).map(Some).collect(),
-            _ => grouped(alerts::CHANNELS.len(), alerts::EVENTS.len()),
+            _ => grouped(&[alerts::CHANNELS.len(), alerts::EVENTS.len()]),
         }
     }
 
@@ -961,10 +1515,15 @@ impl App {
         let Some(Some(i)) = self.settings_rows().get(row).copied() else { return };
         match self.settings {
             Some(0) => {
-                if let Some((o, _)) = OVERLAY_NAMES.get(i) {
+                let (a, b, c) = (STYLE_NAMES.len(), STYLE_NAMES.len() + OVERLAY_NAMES.len(), STYLE_NAMES.len() + OVERLAY_NAMES.len() + OSC_NAMES.len());
+                if let Some((st, _)) = STYLE_NAMES.get(i) {
+                    self.style = *st;
+                } else if let Some((o, _)) = OVERLAY_NAMES.get(i - a) {
                     self.overlay = *o;
-                } else if let Some((o, _)) = OSC_NAMES.get(i - OVERLAY_NAMES.len()) {
+                } else if let Some((o, _)) = OSC_NAMES.get(i - b) {
                     self.osc = *o;
+                } else if let Some(v) = self.show.get_mut(i - c) {
+                    *v = !*v;
                 }
                 self.save_view();
             }
@@ -991,6 +1550,42 @@ impl App {
         } else {
             self.ea_cmd(args(&["ea", "resume", &id]), format!("start EA {id}"));
         }
+    }
+
+    /// Settings → EAs → Enter on row `i`: load its settings into the form.
+    fn open_ea_form(&mut self, i: usize) {
+        let Some(id) = self.eas.get(i).and_then(|e| e["id"].as_str()).map(String::from) else { return };
+        let c = self.creds.clone();
+        spawn(&self.tx, async move {
+            match daemon::run_json(&c, args(&["ea", "inputs", &id]), false).await {
+                Ok((v, 0)) => Msg::EaInputs(id, v.first().and_then(|x| x["inputs"].as_array().cloned()).unwrap_or_default()),
+                Ok((v, _)) => Msg::Err(v.first().and_then(|x| x["error"].as_str()).unwrap_or("ea inputs failed").to_string()),
+                Err(e) => Msg::Err(format!("ea inputs: {e}")),
+            }
+        });
+    }
+
+    /// Enter in the EA form: send what changed (`ea set`); real orders need a yes first.
+    fn submit_ea_form(&mut self) {
+        let Some(f) = self.ea_form.take() else { return };
+        let changed: Vec<String> = f.rows.iter().filter(|r| r.5 != r.6).map(|r| format!("{}={}", r.0, r.5)).collect();
+        if changed.is_empty() {
+            self.info("nothing changed", false);
+            return;
+        }
+        let mut argv = args(&["ea", "set", &f.id]);
+        argv.extend(changed.iter().cloned());
+        let desc = format!("{}: {}", f.id, changed.join(" "));
+        // switching dry run off on a real account starts real trading
+        if changed.iter().any(|c| c == "dry_run=off") && !self.is_demo() {
+            if !self.live {
+                self.info("REAL account: trading is off. Restart with `mt5 --live` to allow it", true);
+                return;
+            }
+            self.confirm = Some((format!("{} now sends REAL orders", f.id), argv));
+            return;
+        }
+        self.ea_cmd(argv, desc);
     }
 
     fn ea_cmd(&mut self, argv: Vec<String>, desc: String) {
@@ -1110,6 +1705,7 @@ impl App {
                     }
                     Hit::Accounts { offset } => row(offset, i(offset) <= self.accts.as_ref().map_or(0, |l| l.len())),
                     Hit::Settings { offset } => row(offset, self.settings_rows().get(i(offset)).is_some_and(Option::is_some)),
+                    Hit::DrawMenu { offset } => row(offset, i(offset) < DRAW_ROWS && i(offset) != ROW_GAP),
                     _ => Some((r, false)),
                 }
             }
@@ -1118,7 +1714,7 @@ impl App {
         let over_hit = over.map(|(_, h)| h).filter(|_| self.hovered.is_some());
         let shape = match over_hit {
             // popup background (the "cover" rows) is not a button
-            Some(Hit::Settings { offset } | Hit::Accounts { offset }) if offset >= usize::MAX / 4 => "default",
+            Some(Hit::Settings { offset } | Hit::Accounts { offset } | Hit::DrawMenu { offset }) if offset >= usize::MAX / 4 => "default",
             Some(_) if self.ask.is_none() && self.confirm.is_none() && self.ticket.is_none() && self.edit.is_none() => "pointer",
             _ if self.cross_on && self.geom.borrow().as_ref().is_some_and(|g| g.contains(x, y)) => "crosshair",
             _ => "default",
@@ -1158,6 +1754,20 @@ impl App {
             }
             return true;
         }
+        if self.draw_menu.is_some() {
+            match hit {
+                Some((r, Hit::DrawMenu { offset })) if offset < usize::MAX / 4 => {
+                    let i = offset + (y - r.y) as usize;
+                    if i < DRAW_ROWS && i != ROW_GAP {
+                        self.draw_pick(i);
+                    }
+                }
+                Some((_, Hit::DrawMenu { .. })) => {}
+                // a click elsewhere (the button included) closes it
+                _ => self.draw_menu = None,
+            }
+            return true;
+        }
         if self.accts.is_some() {
             match hit {
                 Some((r, Hit::Accounts { offset })) => {
@@ -1173,6 +1783,12 @@ impl App {
             return true;
         }
         let Some((r, hit)) = hit else { return false };
+        if !matches!(hit, Hit::Draw) {
+            // a click on the rest of the screen (watchlist, tabs, timeframes…) leaves drawing mode,
+            // so it acts on what was clicked instead of placing a point
+            self.pen = None;
+            self.pick_off();
+        }
         let row = |offset: usize| offset + (y - r.y) as usize;
         match hit {
             Hit::Tf(i) => {
@@ -1217,9 +1833,84 @@ impl App {
                 }
             }
             Hit::Gear => self.open_settings(0),
-            Hit::Accounts { .. } | Hit::Settings { .. } | Hit::SettingsTab(_) => {}
+            Hit::Draw => {
+                if let Some(p) = self.pen.take() {
+                    self.info(format!("{} cancelled", p.tool.name().to_lowercase()), false);
+                } else if self.erasing || self.moving {
+                    self.pick_off();
+                } else {
+                    self.clear_armed = false;
+                    self.draw_menu = Some(0);
+                }
+            }
+            Hit::Accounts { .. } | Hit::Settings { .. } | Hit::SettingsTab(_) | Hit::DrawMenu { .. } => {}
         }
         true
+    }
+
+    /// Drag a position's SL / TP line (or its entry line, for a new one) on the chart. Letting go
+    /// opens the SL/TP dialog filled in with the new price: nothing is sent before Enter there.
+    fn sltp_mouse(&mut self, kind: MouseEventKind, x: u16, y: u16) -> bool {
+        use crossterm::event::MouseButton::Left;
+        let price = |s: &Self| -> Option<f64> {
+            let g = s.geom.borrow();
+            let g = g.as_ref()?;
+            let k = 10f64.powi(s.digits as i32);
+            (g.contains(x, y) || (x >= g.plot.x && x < g.plot.x + g.plot.width + 12)).then(|| (g.price_at(y.clamp(g.plot.y, g.plot.y + g.plot.height - 1)) * k).round() / k)
+        };
+        match kind {
+            MouseEventKind::Down(Left) if self.pen.is_none() && !self.erasing && !self.moving && self.accts.is_none() && self.settings.is_none() && self.draw_menu.is_none() => {
+                let hit = self.grips.borrow().iter().find(|g| g.0 == y).copied();
+                let inside = self.geom.borrow().as_ref().is_some_and(|g| x >= g.plot.x && x < g.plot.x + g.plot.width + 12);
+                match (hit, inside, price(self)) {
+                    (Some((_, ticket, grip)), true, Some(p)) => {
+                        self.sltp_drag = Some(SlTpDrag { ticket, grip, price: p });
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            MouseEventKind::Drag(Left) if self.sltp_drag.is_some() => {
+                if let (Some(p), Some(d)) = (price(self), self.sltp_drag.as_mut()) {
+                    d.price = p;
+                }
+                true
+            }
+            MouseEventKind::Up(Left) if self.sltp_drag.is_some() => {
+                let d = self.sltp_drag.take().unwrap();
+                let Some(pos) = self.positions().iter().find(|p| p["ticket"].as_i64() == Some(d.ticket)).cloned() else { return true };
+                let open = pos["price_open"].as_f64().unwrap_or(0.0);
+                let was = match d.grip {
+                    Grip::Sl => pos["sl"].as_f64().unwrap_or(0.0),
+                    Grip::Tp => pos["tp"].as_f64().unwrap_or(0.0),
+                    Grip::Entry => open,
+                };
+                if (d.price - was).abs() < 10f64.powi(-(self.digits as i32)) / 2.0 {
+                    return true; // a click, not a drag
+                }
+                let buy = pos["side"].as_str() == Some("BUY");
+                let field = match d.grip {
+                    Grip::Sl => 0,
+                    Grip::Tp => 1,
+                    // above the entry is profit for a buy, loss for a sell
+                    Grip::Entry => usize::from((d.price > open) == buy),
+                };
+                // the dialog for that position, the dragged price typed in
+                if let Some(i) = self.positions().iter().position(|p| p["ticket"].as_i64() == Some(d.ticket)) {
+                    self.tab = 0;
+                    self.bottom_state.select(Some(i));
+                    self.open_edit();
+                    if let Some(e) = self.edit.as_mut() {
+                        let v = fmt_px(d.price, e.digits);
+                        if field == 0 { e.sl = v } else { e.tp = v }
+                        e.field = field;
+                        e.touched[field] = true;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     fn open_edit(&mut self) {
@@ -1341,7 +2032,7 @@ impl App {
             self.edit = None;
             return;
         }
-        if code == KeyCode::Esc && self.ticket.is_none() && self.confirm.is_none() && self.accts.is_none() && self.clear_ruler() {
+        if code == KeyCode::Esc && self.ticket.is_none() && self.confirm.is_none() && self.accts.is_none() && self.draw_menu.is_none() && self.pen.is_none() && !self.erasing && !self.moving && self.clear_ruler() {
             return;
         }
         if let Some((side, mut text)) = self.ticket.take() {
@@ -1395,6 +2086,57 @@ impl App {
             self.ticket = Some((side, text));
             return;
         }
+        if let Some(f) = self.ea_form.as_mut() {
+            let n = f.rows.len();
+            match code {
+                KeyCode::Esc => {
+                    self.ea_form = None;
+                    self.info("not changed", false);
+                }
+                KeyCode::Enter => self.submit_ea_form(),
+                KeyCode::Up | KeyCode::BackTab => {
+                    f.sel = (f.sel + n - 1) % n.max(1);
+                    f.touched = false;
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    f.sel = (f.sel + 1) % n.max(1);
+                    f.touched = false;
+                }
+                _ => {
+                    let Some(row) = f.rows.get_mut(f.sel) else { return };
+                    if row.2 == "bool" {
+                        if matches!(code, KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right) {
+                            row.5 = if row.5 == "on" { "off".into() } else { "on".into() };
+                        }
+                    } else if let Some(opts) = row.2.strip_prefix("enum:") {
+                        let opts: Vec<&str> = opts.split('|').collect();
+                        let i = opts.iter().position(|o| *o == row.5).unwrap_or(0);
+                        let n = opts.len().max(1);
+                        match code {
+                            KeyCode::Char(' ') | KeyCode::Right => row.5 = opts[(i + 1) % n].to_string(),
+                            KeyCode::Left => row.5 = opts[(i + n - 1) % n].to_string(),
+                            _ => {}
+                        }
+                    } else {
+                        match code {
+                            KeyCode::Backspace => {
+                                row.5.pop();
+                                f.touched = true;
+                            }
+                            KeyCode::Char(c) if c.is_ascii_digit() || c == '.' || c == '-' => {
+                                if !f.touched {
+                                    row.5.clear();
+                                    f.touched = true;
+                                }
+                                row.5.push(c);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            return;
+        }
         if let Some((_, text)) = self.ask.as_mut() {
             match code {
                 KeyCode::Esc => self.ask = None,
@@ -1428,6 +2170,11 @@ impl App {
                 KeyCode::Down => self.settings_state.select(Some(self.settings_step(i, 1))),
                 KeyCode::Left | KeyCode::BackTab => self.open_settings((tab + SETTINGS_TABS.len() - 1) % SETTINGS_TABS.len()),
                 KeyCode::Right | KeyCode::Tab => self.open_settings((tab + 1) % SETTINGS_TABS.len()),
+                KeyCode::Enter if tab == 1 && i < n => {
+                    if let Some(Some(k)) = self.settings_rows().get(i).copied() {
+                        self.open_ea_form(k);
+                    }
+                }
                 KeyCode::Enter | KeyCode::Char(' ') if i < n => self.settings_pick(i),
                 KeyCode::Char('t') if tab == 2 => {
                     self.info("sending a test alert…", false);
@@ -1477,6 +2224,111 @@ impl App {
             }
             return;
         }
+        if let Some(i) = self.draw_menu {
+            match code {
+                KeyCode::Up | KeyCode::Down => {
+                    self.clear_armed = false;
+                    self.draw_menu = Some(Self::draw_menu_step(i, if code == KeyCode::Up { -1 } else { 1 }));
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => self.draw_pick(i),
+                KeyCode::Char(c @ '1'..='9') if (c as usize - '1' as usize) < Tool::ALL.len() => self.draw_pick(c as usize - '1' as usize),
+                KeyCode::Char('e') => self.draw_pick(ROW_ERASER),
+                KeyCode::Char('a') => self.draw_pick(ROW_ALERT),
+                KeyCode::Char('m') => self.draw_pick(ROW_MOVE),
+                KeyCode::Char('u') | KeyCode::Backspace => self.draw_pick(ROW_UNDO),
+                KeyCode::Esc | KeyCode::Char('d') | KeyCode::Char('q') => self.draw_menu = None,
+                _ => {}
+            }
+            return;
+        }
+        if let Some(pen) = self.pen {
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.pen = None;
+                    self.info(format!("{} cancelled", pen.tool.name().to_lowercase()), false);
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => self.pen_place(),
+                KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down => self.pen_move(code, mods.contains(KeyModifiers::SHIFT)),
+                KeyCode::Char('u') if pen.first.is_none() => self.undo_drawings(),
+                KeyCode::Char('d') => {
+                    self.pen = None;
+                    self.clear_armed = false;
+                    self.draw_menu = Some(Tool::ALL.iter().position(|t| *t == pen.tool).unwrap_or(0));
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.moving {
+            let fast = if mods.contains(KeyModifiers::SHIFT) { 5 } else { 1 };
+            let rowp = self.geom.borrow().as_ref().map_or(0.0, |g| (g.hi - g.lo) / g.plot.height.max(1) as f64);
+            if let Some(g) = self.grab.as_mut() {
+                match code {
+                    KeyCode::Esc => {
+                        self.grab_end(false);
+                        self.info("move cancelled", false);
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => self.grab_end(true),
+                    KeyCode::Left => g.dk -= fast,
+                    KeyCode::Right => g.dk += fast,
+                    KeyCode::Up => g.dp += rowp * fast as f64,
+                    KeyCode::Down => g.dp -= rowp * fast as f64,
+                    _ => {}
+                }
+                if self.grab.as_ref().is_some_and(|g| g.from.is_none() || matches!(code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down)) {
+                    if let Some(g) = self.grab.as_mut() {
+                        g.from = None; // keys took over from the mouse
+                    }
+                    self.grab_update();
+                }
+                return;
+            }
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.pick_off();
+                    self.info("move off", false);
+                }
+                KeyCode::Right | KeyCode::Down | KeyCode::Tab => self.pick_step(1),
+                KeyCode::Left | KeyCode::Up | KeyCode::BackTab => self.pick_step(-1),
+                KeyCode::Enter | KeyCode::Char(' ') => match self.pick_target {
+                    Some(i) => self.grab_start(i, None),
+                    None => self.pick_step(1),
+                },
+                KeyCode::Char('u') => self.undo_drawings(),
+                KeyCode::Char('d') => {
+                    self.pick_off();
+                    self.clear_armed = false;
+                    self.draw_menu = Some(ROW_MOVE);
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.erasing {
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.erasing = false;
+                    self.info(if self.alerting { "alert tool off" } else { "eraser off" }, false);
+                }
+                KeyCode::Right | KeyCode::Down | KeyCode::Tab => self.pick_step(1),
+                KeyCode::Left | KeyCode::Up | KeyCode::BackTab => self.pick_step(-1),
+                KeyCode::Enter | KeyCode::Delete | KeyCode::Backspace | KeyCode::Char(' ') => {
+                    if let Some(i) = self.pick_target {
+                        self.pick_act(i);
+                    } else {
+                        self.pick_step(1);
+                    }
+                }
+                KeyCode::Char('u') => self.undo_drawings(),
+                KeyCode::Char('d') => {
+                    self.erasing = false;
+                    self.clear_armed = false;
+                    self.draw_menu = Some(if self.alerting { ROW_ALERT } else { ROW_ERASER });
+                }
+                _ => {}
+            }
+            return;
+        }
         match code {
             KeyCode::Char('q') => self.quit = true, // not Esc: one Esc too many after a dialog must not quit
             KeyCode::Tab => {
@@ -1517,6 +2369,11 @@ impl App {
             KeyCode::Char('h') => self.set_tab((self.tab + 1) % 4),
             KeyCode::Char(',') => self.open_settings(0),
             KeyCode::Char('n') => self.open_settings(2),
+            KeyCode::Char('d') => {
+                self.clear_armed = false;
+                self.draw_menu = Some(0);
+            }
+            KeyCode::Char('u') => self.undo_drawings(),
             KeyCode::Char('a') => {
                 spawn(&self.tx, async move {
                     let mut list = vec![];
@@ -1679,6 +2536,25 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
         ruler_a: None,
         ruler_b: None,
         drag_from: None,
+        draw_menu: None,
+        pen: None,
+        drawings: vec![],
+        drawings_for: String::new(),
+        drawings_seen: None,
+        clear_armed: false,
+        erasing: false,
+        alerting: false,
+        moving: false,
+        show: [false, true, true, false],
+        style: ChartKind::Candles,
+        server_off: None,
+        grab: None,
+        pick_target: None,
+        undo: vec![],
+        drawn: Default::default(),
+        grips: Default::default(),
+        sltp_drag: None,
+        draw_btn: Default::default(),
         pan_from: None,
         geom: Default::default(),
         overlay: Overlay::Sma,
@@ -1714,6 +2590,7 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
         settings: None,
         settings_state: TableState::default().with_selected(Some(0)),
         ask: None,
+        ea_form: None,
         alert_busy: None,
         saved: View::default(),
         exit: Exit::Quit,
@@ -1732,6 +2609,8 @@ pub async fn run(creds: Creds, account_name: String, live: bool, symbol: Option<
     }
     app.tab = saved.tab.unwrap_or(0).min(3);
     app.cross_on = saved.crosshair.unwrap_or(false);
+    app.show = [saved.show_ask.unwrap_or(false), saved.show_trades.unwrap_or(true), saved.show_countdown.unwrap_or(true), saved.show_volume.unwrap_or(false)];
+    app.style = saved.chart_style.and_then(|i| STYLE_NAMES.get(i)).map_or(ChartKind::Candles, |(s, _)| *s);
     app.saved = saved;
     app.load_symbol(&first);
     app.load_bars();
@@ -2021,9 +2900,9 @@ async fn snapshot(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<Msg
             }
             continue;
         }
-        // mouse: `%x,y;` move, `@x,y;` click, `&x,y;` / `*x,y;` horizontal wheel left / right,
-        // `$x,y,x2;` drag from x to x2
-        if matches!(k, '%' | '@' | '&' | '*' | '$') {
+        // mouse: `%x,y;` move, `@x,y;` click, `!x,y;` right-click, `&x,y;` / `*x,y;` horizontal wheel left / right,
+        // `$x,y,x2[,y2];` drag from (x,y) to (x2,y2)
+        if matches!(k, '%' | '@' | '&' | '*' | '$' | '!') {
             let end = keys[i..].iter().position(|c| *c == ';').map_or(keys.len(), |p| i + p);
             let txt: String = keys[i..end].iter().collect();
             i = end + 1;
@@ -2034,11 +2913,12 @@ async fn snapshot(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<Msg
                     '%' => app.mouse(MouseEventKind::Moved, x, y),
                     '&' => app.mouse(MouseEventKind::ScrollLeft, x, y),
                     '*' => app.mouse(MouseEventKind::ScrollRight, x, y),
+                    '!' => app.mouse(MouseEventKind::Down(crossterm::event::MouseButton::Right), x, y),
                     '$' => {
-                        let x2 = n.get(2).copied().unwrap_or(x);
+                        let (x2, y2) = (n.get(2).copied().unwrap_or(x), n.get(3).copied().unwrap_or(y));
                         app.mouse(MouseEventKind::Down(Left), x, y);
-                        app.mouse(MouseEventKind::Drag(Left), x2, y);
-                        app.mouse(MouseEventKind::Up(Left), x2, y);
+                        app.mouse(MouseEventKind::Drag(Left), x2, y2);
+                        app.mouse(MouseEventKind::Up(Left), x2, y2);
                     }
                     _ => {
                         app.mouse(MouseEventKind::Down(Left), x, y);
@@ -2091,6 +2971,24 @@ async fn snapshot(mut app: App, mut rx: tokio::sync::mpsc::UnboundedReceiver<Msg
 
 fn ui(f: &mut Frame, app: &mut App) {
     app.hits.borrow_mut().clear();
+    // rebuilt by the chart; they stay empty while it is loading or the window is too small, so
+    // nothing is placed or removed by what was on screen before
+    app.drawn.borrow_mut().clear();
+    app.grips.borrow_mut().clear();
+    *app.geom.borrow_mut() = None;
+    let seen = draw::changed();
+    if (app.drawings_for != app.symbol || app.drawings_seen != seen) && app.grab.is_none() {
+        if app.drawings_for != app.symbol {
+            app.pen = None;
+            app.erasing = false;
+            app.moving = false;
+            app.undo.clear();
+        }
+        app.pick_target = None;
+        app.drawings = draw::load(&app.symbol);
+        app.drawings_for = app.symbol.clone();
+        app.drawings_seen = seen;
+    }
     let a = f.area();
     let osc_need = if app.osc == Osc::None { 0 } else { 9 };
     if a.width < 90 || a.height < 24 + osc_need {
@@ -2119,8 +3017,14 @@ fn ui(f: &mut Frame, app: &mut App) {
     if app.settings.is_some() {
         draw_settings(f, app);
     }
+    if app.draw_menu.is_some() {
+        draw_draw_menu(f, app);
+    }
     if app.ask.is_some() {
         draw_ask(f, app);
+    }
+    if app.ea_form.is_some() {
+        draw_ea_form(f, app);
     }
     if let Some((r, is_row)) = app.hovered {
         let r = r.intersection(f.area());
@@ -2272,6 +3176,58 @@ fn draw_ask(f: &mut Frame, app: &App) {
     f.render_widget(Paragraph::new(lines).block(Block::bordered().title(title).border_style(Style::default().fg(Color::Cyan))), r);
 }
 
+fn draw_ea_form(f: &mut Frame, app: &App) {
+    let Some(form) = &app.ea_form else { return };
+    let area = f.area();
+    let w = 78u16.min(area.width.saturating_sub(4));
+    let h = (form.rows.len() as u16 + 4).min(area.height.saturating_sub(2));
+    let r = Rect { x: area.x + (area.width.saturating_sub(w)) / 2, y: area.y + area.height.saturating_sub(h) / 3, width: w, height: h };
+    let mut lines: Vec<Line> = vec![];
+    for (i, (key, label, kind, min, max, v, orig)) in form.rows.iter().enumerate() {
+        let sel = i == form.sel;
+        let changed = v != orig;
+        let range = if kind == "bool" {
+            "Space: on / off".to_string()
+        } else if let Some(o) = kind.strip_prefix("enum:") {
+            format!("Space: {}", o.replace('|', " / "))
+        } else {
+            format!("{} – {}", fmt_num(*min), fmt_num(*max))
+        };
+        let st = if sel { Style::default().bg(Color::Rgb(40, 44, 52)).add_modifier(Modifier::BOLD) } else { Style::default() };
+        lines.push(
+            Line::from(vec![
+                Span::styled(if sel { "▶ " } else { "  " }, Style::default().fg(Color::Cyan)),
+                Span::raw(format!("{:<34}", label.chars().take(33).collect::<String>())),
+                Span::styled(format!(" {:<10}", if v.is_empty() { "…" } else { v }), Style::default().fg(if changed { Color::Yellow } else { Color::Reset })),
+                Span::styled(if sel && kind != "bool" && !kind.starts_with("enum:") { "▏" } else { " " }, Style::default().fg(Color::Cyan)),
+                Span::styled(format!(" {range}"), Style::default().fg(DIM)),
+                Span::styled(format!("  {key}"), Style::default().fg(Color::Rgb(70, 74, 84))),
+            ])
+            .style(st),
+        );
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(" Enter ", Style::default().bg(UP).fg(Color::Black)),
+        Span::raw(" apply (a running EA restarts on it)   "),
+        Span::styled(" ↑↓ ", Style::default().bg(DIM)),
+        Span::raw(" move   "),
+        Span::styled(" Esc ", Style::default().bg(DIM)),
+        Span::raw(" cancel"),
+    ]));
+    f.render_widget(Clear, r);
+    f.render_widget(Paragraph::new(lines).block(Block::bordered().title(format!(" ⚙ {} — settings ", form.id)).border_style(Style::default().fg(Color::Cyan))), r);
+}
+
+/// 0.01 → "0.01", 1e9 → "any"
+fn fmt_num(x: f64) -> String {
+    if x.abs() >= 1e8 {
+        "any".into()
+    } else {
+        format!("{x}")
+    }
+}
+
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
@@ -2280,7 +3236,7 @@ fn capitalize(s: &str) -> String {
 fn draw_settings(f: &mut Frame, app: &mut App) {
     let Some(tab) = app.settings else { return };
     let area = f.area();
-    let rows_n = (alerts::CHANNELS.len() + alerts::EVENTS.len()).max(OVERLAY_NAMES.len() + OSC_NAMES.len()) as u16 + 3;
+    let rows_n = (alerts::CHANNELS.len() + alerts::EVENTS.len() + 3).max(STYLE_NAMES.len() + OVERLAY_NAMES.len() + OSC_NAMES.len() + SHOW_NAMES.len() + 9) as u16;
     let h = (rows_n + 6).min(area.height.saturating_sub(2));
     let w = 84u16.min(area.width.saturating_sub(4));
     let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height.saturating_sub(h)) / 3, width: w, height: h };
@@ -2307,11 +3263,15 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
     let heading = |t: &'static str| Row::new(vec![Cell::from(""), Cell::from(Span::styled(t, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))]);
     let (header, rows, widths, foot): (Vec<&str>, Vec<Row>, Vec<Constraint>, String) = match tab {
         0 => {
-            let mut rows = vec![heading("ON THE CHART")];
+            let mut rows = vec![heading("CHART TYPE")];
+            rows.extend(STYLE_NAMES.iter().map(|(st, name)| Row::new(vec![Cell::from(radio(app.style == *st)), Cell::from(name.to_string())])));
+            rows.extend([Row::new(vec![""]), heading("ON THE CHART")]);
             rows.extend(OVERLAY_NAMES.iter().map(|(o, name)| Row::new(vec![Cell::from(radio(app.overlay == *o)), Cell::from(name.to_string())])));
             rows.extend([Row::new(vec![""]), heading("BELOW THE CHART")]);
             rows.extend(OSC_NAMES.iter().map(|(o, name)| Row::new(vec![Cell::from(radio(app.osc == *o)), Cell::from(name.to_string())])));
-            (vec![], rows, vec![Constraint::Length(4), Constraint::Min(20)], "pick one in each group · keys: i cycles the overlay, o the oscillator".into())
+            rows.extend([Row::new(vec![""]), heading("SHOW")]);
+            rows.extend(SHOW_NAMES.iter().enumerate().map(|(i, name)| Row::new(vec![Cell::from(check(app.show[i])), Cell::from(name.to_string())])));
+            (vec![], rows, vec![Constraint::Length(4), Constraint::Min(20)], "pick one in each group, switch what to show · keys: i cycles the overlay, o the oscillator".into())
         }
         1 => {
             let rows = app
@@ -2330,7 +3290,7 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
                     ])
                 })
                 .collect();
-            let foot = if app.eas.is_empty() { "no EA yet — mt5 ea start threecandle --lots 0.01 --dry-run".to_string() } else { "stopping leaves its open trade with its SL · new EA: mt5 ea start …".into() };
+            let foot = if app.eas.is_empty() { "no EA yet — mt5 ea start threecandle --lots 0.01 --dry-run".to_string() } else { "Space start / stop · Enter settings · stopping leaves its open trade with its SL".into() };
             (vec!["", "EA", "STATUS", "MODE", ""], rows, vec![Constraint::Length(4), Constraint::Length(24), Constraint::Length(9), Constraint::Length(8), Constraint::Min(10)], foot)
         }
         _ => {
@@ -2379,6 +3339,63 @@ fn draw_settings(f: &mut Frame, app: &mut App) {
     // tab hits were pushed before the cover: push them again on top
     let tabs: Vec<(Rect, Hit)> = app.hits.borrow().iter().filter(|(_, h)| matches!(h, Hit::SettingsTab(_))).cloned().collect();
     app.hits.borrow_mut().extend(tabs);
+}
+
+fn draw_draw_menu(f: &mut Frame, app: &mut App) {
+    let Some(sel) = app.draw_menu else { return };
+    let area = f.area();
+    let btn = app.draw_btn.get();
+    let (w, h) = (44u16.min(area.width), DRAW_ROWS as u16 + 2);
+    let r = Rect { x: btn.x.min(area.right().saturating_sub(w)), y: (btn.y + 1).min(area.bottom().saturating_sub(h)), width: w, height: h };
+    let n = app.drawings.len();
+    let mut lines = vec![];
+    for (i, t) in Tool::ALL.iter().enumerate() {
+        let how = if t.sized() { "centre, size" } else if t.points() == 2 { "2 points" } else { "1 point" };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {} ", i + 1), Style::default().fg(DIM)),
+            Span::styled(format!(" {}  ", t.icon()), Style::default().fg(PEN)),
+            Span::raw(format!("{:<18}", t.name())),
+            Span::styled(how, Style::default().fg(DIM)),
+        ]));
+    }
+    let st = |on: bool| Style::default().fg(if on { Color::Reset } else { DIM });
+    lines.push(Line::from(vec![
+        Span::styled(" m ", Style::default().fg(DIM)),
+        Span::styled(" ✥  ", Style::default().fg(MOVING)),
+        Span::styled(format!("{:<18}", "Move"), st(n > 0)),
+        Span::styled("pick up, put down", Style::default().fg(DIM)),
+    ]));
+    let lines_n = app.drawings.iter().filter(|d| d.alertable()).count();
+    lines.push(Line::from(vec![
+        Span::styled(" a ", Style::default().fg(DIM)),
+        Span::styled(" 🔔 ", Style::default().fg(ALERT)),
+        Span::styled(format!("{:<18}", "Alert"), st(lines_n > 0)),
+        Span::styled("price crosses a line", Style::default().fg(DIM)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(" e ", Style::default().fg(DIM)),
+        Span::styled(" ⌫  ", Style::default().fg(ERASE)),
+        Span::styled(format!("{:<18}", "Eraser"), st(n > 0)),
+        Span::styled("click to remove", Style::default().fg(DIM)),
+    ]));
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![Span::styled(" u ", Style::default().fg(DIM)), Span::styled(" ↶  Undo", st(!app.undo.is_empty()))]));
+    if app.clear_armed {
+        lines.push(Line::from(vec![Span::raw("   "), Span::styled(format!(" ✕  Again to remove all {n}"), Style::default().fg(DOWN).add_modifier(Modifier::BOLD))]));
+    } else {
+        lines.push(Line::from(vec![Span::raw("   "), Span::styled(format!(" ✕  Remove all on {} ({n})", app.symbol), st(n > 0))]));
+    }
+    for (i, l) in lines.iter_mut().enumerate() {
+        if i == sel {
+            *l = l.clone().style(Style::default().bg(Color::Rgb(40, 44, 52)).add_modifier(Modifier::BOLD));
+        }
+    }
+    let p = Paragraph::new(lines).block(Block::bordered().title(" ✎ Draw — ↑↓ Enter · Esc ").border_style(Style::default().fg(PEN)));
+    f.render_widget(Clear, r);
+    f.render_widget(p, r);
+    let body = Rect { x: r.x + 1, y: r.y + 1, width: r.width.saturating_sub(2), height: r.height.saturating_sub(2) };
+    app.hits.borrow_mut().push((r, Hit::DrawMenu { offset: usize::MAX / 2 }));
+    app.hits.borrow_mut().push((body, Hit::DrawMenu { offset: 0 }));
 }
 
 fn draw_accounts(f: &mut Frame, app: &mut App) {
@@ -2510,6 +3527,22 @@ fn overlays(app: &App) -> Vec<(String, Vec<f64>, Color)> {
 }
 
 /// Returns (plot width, visible bar range) so the oscillator pane lines up.
+/// Which line of a position is dragged: its SL, its TP, or the entry (pulled out into a new SL
+/// or TP, whichever side of the entry it is let go on).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Grip {
+    Sl,
+    Tp,
+    Entry,
+}
+
+#[derive(Clone, Copy)]
+struct SlTpDrag {
+    ticket: i64,
+    grip: Grip,
+    price: f64,
+}
+
 struct Edit {
     ticket: i64,
     symbol: String,
@@ -2529,6 +3562,13 @@ struct Geom {
     cols: Vec<Bar>,
     lo: f64,
     hi: f64,
+    /// seconds per bar (to count on past the newest bar)
+    step: i64,
+    /// times of the bars after the last column, when scrolled back (they are real bars, with
+    /// their own gaps: weekends, sessions)
+    after: Vec<i64>,
+    /// cell of a candle's column that holds its wick
+    wick_dx: u16,
 }
 
 impl Geom {
@@ -2556,6 +3596,29 @@ impl Geom {
     fn contains(&self, x: u16, y: u16) -> bool {
         x >= self.plot.x && x < self.plot.x + self.plot.width && y >= self.plot.y && y < self.plot.y + self.plot.height
     }
+    /// Bar time of screen column `x`, counted on in bars past the newest one (the empty margin).
+    fn time_at(&self, x: u16) -> Option<i64> {
+        let i = (x.checked_sub(self.plot.x)? / self.per.max(1)) as usize;
+        if let Some(b) = self.cols.get(i) {
+            return Some(b.t);
+        }
+        let j = i - self.cols.len();
+        if let Some(t) = self.after.get(j) {
+            return Some(*t);
+        }
+        let last = self.after.last().copied().or(self.cols.last().map(|b| b.t))?;
+        (self.step > 0).then(|| last + (j + 1 - self.after.len()) as i64 * self.step)
+    }
+    /// (time, price) of a cell anywhere in the plot, the right margin included.
+    fn point_any(&self, x: u16, y: u16) -> Option<(i64, f64)> {
+        Some((self.time_at(x)?, self.price_at(y)))
+    }
+    /// The wick cell of the candle column holding `x`.
+    fn snap_x(&self, x: u16) -> u16 {
+        let per = self.per.max(1);
+        let x = x.clamp(self.plot.x, (self.plot.x + self.plot.width).saturating_sub(1));
+        (self.plot.x + (x - self.plot.x) / per * per + self.wick_dx).min((self.plot.x + self.plot.width).saturating_sub(1))
+    }
 }
 
 /// Merge consecutive bars into one (for zoomed-out views).
@@ -2566,8 +3629,19 @@ fn merge(b: &[Bar]) -> Bar {
         h: b.iter().map(|x| x.h).fold(f64::MIN, f64::max),
         l: b.iter().map(|x| x.l).fold(f64::MAX, f64::min),
         c: b[b.len() - 1].c,
-        ..b[b.len() - 1]
+        v: b.iter().map(|x| x.v).sum(),
     }
+}
+
+/// Heikin Ashi bars of `b` (each from the previous one, so computed over all loaded bars).
+fn heikin_ashi(b: &[Bar]) -> Vec<Bar> {
+    let mut out: Vec<Bar> = Vec::with_capacity(b.len());
+    for x in b {
+        let c = (x.o + x.h + x.l + x.c) / 4.0;
+        let o = out.last().map_or((x.o + x.c) / 2.0, |p| (p.o + p.c) / 2.0);
+        out.push(Bar { t: x.t, o, h: x.h.max(o).max(c), l: x.l.min(o).min(c), c, v: x.v });
+    }
+    out
 }
 
 /// Returns the plot width, cells per column, and for each column the index of its last raw bar.
@@ -2592,6 +3666,28 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
         x += w;
         title.push(span);
     }
+    let draw_label = match app.pen {
+        _ if app.erasing && app.alerting => " 🔔 Alert ".to_string(),
+        _ if app.erasing => " ⌫ Eraser ".to_string(),
+        _ if app.moving => " ✥ Move ".to_string(),
+        Some(p) if p.tool.points() == 2 => format!(" ✎ {} {}/2 ", p.tool.name(), if p.first.is_some() { 2 } else { 1 }),
+        Some(p) => format!(" ✎ {} ", p.tool.name()),
+        None => " ✎ Draw ".into(),
+    };
+    let draw_span = if app.erasing || app.moving {
+        Span::styled(draw_label, Style::default().fg(Color::Black).bg(if app.moving { MOVING } else if app.alerting { ALERT } else { ERASE }).add_modifier(Modifier::BOLD))
+    } else if app.pen.is_some() || app.draw_menu.is_some() {
+        Span::styled(draw_label, Style::default().fg(Color::Black).bg(PEN).add_modifier(Modifier::BOLD))
+    } else {
+        Span::styled(draw_label, Style::default().fg(PEN))
+    };
+    let w = draw_span.width() as u16;
+    if x + w < area.right() {
+        let r = Rect { x, y: area.y, width: w, height: 1 };
+        app.hits.borrow_mut().push((r, Hit::Draw));
+        app.draw_btn.set(r);
+    }
+    title.push(draw_span);
     let hovered = app.cross.filter(|_| app.cross_on).and_then(|(x, _)| app.geom.borrow().as_ref().and_then(|g| g.bar_at(x).copied()));
     if let Some(b) = hovered {
         title.push(Span::styled(format!(" {} ", human::fmt_time(b.t).get(5..16).unwrap_or("")), Style::default().fg(Color::Black).bg(Color::Gray)));
@@ -2628,11 +3724,13 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
     let start = end.saturating_sub(cols * group);
     app.view.set(cols * group);
     // columns, grouped from the newest bar backwards
+    let ha = (app.style == ChartKind::HeikinAshi).then(|| heikin_ashi(&app.bars[..end]));
+    let src: &[Bar] = ha.as_deref().unwrap_or(&app.bars);
     let (mut vis, mut idx) = (vec![], vec![]);
     let mut i = end;
     while i > start {
         let s0 = i.saturating_sub(group).max(start);
-        vis.push(merge(&app.bars[s0..i]));
+        vis.push(merge(&src[s0..i]));
         idx.push(i - 1);
         i = s0;
     }
@@ -2691,7 +3789,76 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
     let even = width % 2 == 0;
     let span = if even { width + 1 } else { width }; // cells the body touches
     let wick_dx = span / 2;
-    for (i, b) in vis.iter().enumerate() {
+    // tick volume under the price, in the bottom fifth (drawn first: price goes over it)
+    if app.show[SHOW_VOLUME] {
+        let rows = (plot.height / 5).max(2) as f64;
+        let vmax = vis.iter().map(|b| b.v).fold(0.0, f64::max);
+        const PART: [char; 8] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇'];
+        for (i, b) in vis.iter().enumerate().filter(|_| vmax > 0.0) {
+            let col = if b.c >= b.o { Color::Rgb(28, 84, 76) } else { Color::Rgb(104, 44, 48) };
+            let eighths = ((b.v / vmax) * rows * 8.0).round().max(1.0) as u16;
+            for x in (0..span.max(1)).map(|dx| plot.x + i as u16 * per + dx) {
+                for k in 0..eighths.div_ceil(8) {
+                    let y = plot.y + plot.height - 1 - k;
+                    let left = eighths - k * 8;
+                    if let Some(c) = buf.cell_mut((x, y)) {
+                        c.set_char(if left >= 8 { '█' } else { PART[left as usize] }).set_fg(col);
+                    }
+                }
+            }
+        }
+    }
+    if app.style == ChartKind::Line {
+        // closes joined by a braille line through each column's centre
+        let mut d = draw::Dots::new(plot.width, plot.height);
+        let pt = |i: usize, p: f64| (((i as u16 * per + wick_dx) * 2) as f64 + 0.5, (hi - p) / (hi - lo) * plot.height as f64 * 4.0);
+        for (i, w) in vis.windows(2).enumerate() {
+            d.line(pt(i, w[0].c), pt(i + 1, w[1].c));
+        }
+        if vis.len() == 1 {
+            let (x, y) = pt(0, vis[0].c);
+            d.dot(x as i64, y as i64);
+        }
+        for ((cx, cy), ch) in d.cells() {
+            if let Some(c) = buf.cell_mut((plot.x + cx, plot.y + cy)) {
+                c.set_char(ch).set_fg(Color::Rgb(90, 160, 255));
+            }
+        }
+    }
+    for (i, b) in vis.iter().enumerate().filter(|_| app.style == ChartKind::Bars) {
+        // OHLC bar: the high-low line, the open as a tick to the left, the close to the right
+        let x = plot.x + i as u16 * per + wick_dx;
+        let col = if b.c >= b.o { UP } else { DOWN };
+        let (wt, wb) = (sub(b.h), sub(b.l));
+        let (ro, rc) = (sub(b.o).clamp(0, subs as i64 - 1) / 2, sub(b.c).clamp(0, subs as i64 - 1) / 2);
+        for r in 0..plot.height {
+            let (u, d) = ((r as i64 * 2) >= wt && (r as i64 * 2) <= wb, (r as i64 * 2 + 1) >= wt && (r as i64 * 2 + 1) <= wb);
+            let (open, close) = (r as i64 == ro, r as i64 == rc);
+            let y = plot.y + r;
+            let ch = match (wick_dx, open, close, u, d) {
+                (0, true, true, ..) => '┼',
+                (0, true, false, ..) => '┤',
+                (0, false, true, ..) => '├',
+                (_, _, _, true, true) => '│',
+                (_, _, _, true, false) => '╵',
+                (_, _, _, false, true) => '╷',
+                _ if open || close => '│',
+                _ => continue,
+            };
+            if let Some(c) = buf.cell_mut((x, y)) {
+                c.set_char(ch).set_fg(col);
+            }
+            // wide enough for ticks beside the line: open on the left, close on the right
+            if wick_dx > 0 {
+                for (hit, tx) in [(open, x - 1), (close, x + 1)] {
+                    if let (true, Some(c)) = (hit, buf.cell_mut((tx, y))) {
+                        c.set_char('─').set_fg(col);
+                    }
+                }
+            }
+        }
+    }
+    for (i, b) in vis.iter().enumerate().filter(|_| matches!(app.style, ChartKind::Candles | ChartKind::HeikinAshi)) {
         let x = plot.x + i as u16 * per;
         let col = if b.c >= b.o { UP } else { DOWN };
         let (wt, wb) = (sub(b.h), sub(b.l));
@@ -2761,18 +3928,41 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
             }
         }
     }
+    // drawings, and the one being placed, over the empty cells (the candles stay on top)
+    let bstep = match TF_SECS[app.tf] {
+        0 => vis.len().checked_sub(2).map(|i| vis[i + 1].t - vis[i].t).filter(|d| *d > 0).unwrap_or(7 * 86400),
+        s => s,
+    };
+    let after = app.bars.get(end..).unwrap_or_default().iter().take(plot.width as usize).map(|b| b.t).collect();
+    let geom = Geom { plot, per, cols: vis.to_vec(), lo, hi, step: bstep, wick_dx, after };
+    let pen_at = app.pen.and_then(|p| p.at).filter(|&(x, y)| geom.contains(x, y));
+    let (pen_lines, vlabels) = draw_drawings(buf, app, &geom, start, group, pen_at);
+    let pen_pt = pen_at.and_then(|(x, y)| geom.point_any(x, y));
     // horizontal lines: price, positions (entry/SL/TP), pending orders
-    let mut lines: Vec<(f64, Color, char, String)> = vec![];
+    let mut lines: Vec<PriceLine> = pen_lines;
+    // index into `lines` → the position line it is, for dragging
+    let mut grip_of: Vec<(usize, i64, Grip)> = vec![];
     for p in app.positions().iter().filter(|p| p["symbol"].as_str() == Some(&app.symbol)) {
         let buy = p["side"].as_str() == Some("BUY");
-        lines.push((p["price_open"].as_f64().unwrap_or(0.0), Color::Blue, '─', format!("{} {}", if buy { "BUY" } else { "SELL" }, p["volume"])));
-        for (k, name, col) in [("sl", "SL", DOWN), ("tp", "TP", UP)] {
-            let px = p[k].as_f64().unwrap_or(0.0);
+        let ticket = p["ticket"].as_i64().unwrap_or(0);
+        let open = p["price_open"].as_f64().unwrap_or(0.0);
+        grip_of.push((lines.len(), ticket, Grip::Entry));
+        lines.push((open, Color::Blue, '─', format!("{} {}", if buy { "BUY" } else { "SELL" }, p["volume"])));
+        let drag = app.sltp_drag.filter(|d| d.ticket == ticket);
+        for (k, name, col, grip) in [("sl", "SL", DOWN, Grip::Sl), ("tp", "TP", UP, Grip::Tp)] {
+            // a new SL/TP pulled out of the entry line takes the side it is on
+            let pulled = drag.filter(|d| d.grip == Grip::Entry && usize::from((d.price > open) == buy) == usize::from(grip == Grip::Tp));
+            let px = match drag.filter(|d| d.grip == grip).or(pulled) {
+                Some(d) => d.price,
+                None => p[k].as_f64().unwrap_or(0.0),
+            };
             let tag = match app.pnl_at(p, px) {
                 Some(v) => format!("{name} {}", app.money(v)),
                 None => name.to_string(),
             };
-            lines.push((px, col, '╌', tag));
+            let moving = drag.is_some_and(|d| d.grip == grip) || pulled.is_some();
+            grip_of.push((lines.len(), ticket, grip));
+            lines.push((px, col, '╌', if moving { format!("{tag} · let go to review") } else { tag }));
         }
     }
     for o in app.orders().iter().filter(|o| o["symbol"].as_str() == Some(&app.symbol)) {
@@ -2781,25 +3971,91 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
     if let Some(b) = app.bars.last() {
         lines.push((b.c, Color::White, '┈', String::new()));
     }
+    if app.show[SHOW_ASK] {
+        if let Some(ask) = app.watch.iter().find(|w| w.name == app.symbol).map(|w| w.ask).filter(|a| *a > 0.0) {
+            lines.push((ask, DOWN, '┈', String::new()));
+        }
+    }
+    // time left on the newest candle (bar times are the server's clock)
+    let countdown = app.server_off.filter(|_| app.show[SHOW_COUNTDOWN]).and_then(|off| {
+        let b = app.bars.last()?;
+        let left = bar_end(b.t, app.tf) - (crate::now() + off);
+        (left > 0).then(|| fmt_left(left))
+    });
+    let mut countdown_row = None;
+    // The price line must meet the last candle's body exactly where it is drawn. A body edge can
+    // fall at the middle of a cell (▀ ▄) or at its border (a whole █, also where the wick joins
+    // in), so place the line on that same half-row boundary (0 = top of the plot).
+    let close_edge = |b: &Bar| -> i64 {
+        let (wt, wb) = (sub(b.h), sub(b.l));
+        let (bt, bb) = (sub(b.o.max(b.c)), sub(b.o.min(b.c)));
+        let wick = |s: i64| s >= wt && s <= wb && !(s >= bt && s <= bb);
+        if b.c >= b.o {
+            // close is the top of the body
+            if bt % 2 == 1 && !thin && wick(bt - 1) { bt - 1 } else { bt }
+        } else if bb % 2 == 0 && !thin && wick(bb + 1) {
+            bb + 2
+        } else {
+            bb + 1
+        }
+    };
+    // the price line sits on the candle's edge; other chart types (and Heikin Ashi, whose close is
+    // not the price) put it at the price itself
+    let last_edge = if app.scroll == 0 && app.style == ChartKind::Candles { vis.last().map(close_edge) } else { None };
+    let bid_edge = app.bars.last().map(|b| last_edge.unwrap_or(sub(b.c) | 1));
     let axis_x = plot.x + plot.width;
     let mut labelled = vec![];
-    for (px, col, ch, tag) in &lines {
+    for (li, (px, col, ch, tag)) in lines.iter().enumerate() {
         if *px <= 0.0 || *px < lo || *px > hi {
             continue;
         }
-        let r = plot.y + (sub(*px) / 2) as u16;
+        // half-row boundary of the line: odd = middle of a cell (┈ ─ ╌), even = a cell border,
+        // drawn as dots on the bottom edge (⣀) of the cell above it (top edge ⠉ at the very top)
+        let is_price = *ch == '┈' && *col == Color::White && tag.is_empty();
+        let is_ask = *ch == '┈' && *col == DOWN && tag.is_empty();
+        let edge = if is_price {
+            last_edge.unwrap_or(sub(*px) | 1)
+        } else if let (true, Some(b)) = (is_ask, bid_edge) {
+            // the bid sits on the candle's edge, which can be a little off its price: keep the ask
+            // (always the higher one) on a row of its own above it, however small the spread
+            (sub(*px) | 1).min(b.saturating_sub(2))
+        } else {
+            sub(*px) | 1
+        };
+        let (r, glyph) = if edge % 2 == 1 {
+            ((edge / 2) as u16, *ch)
+        } else if edge > 0 {
+            ((edge / 2 - 1) as u16, '⣀')
+        } else {
+            (0, '⠉')
+        };
+        let r = plot.y + r.min(plot.height.saturating_sub(1));
         for x in plot.x..axis_x {
             if let Some(c) = buf.cell_mut((x, r)) {
                 if c.symbol() == " " {
-                    c.set_char(*ch).set_fg(*col);
+                    c.set_char(glyph).set_fg(*col);
                 }
             }
         }
         if !tag.is_empty() {
             buf.set_string(plot.x + 1, r, format!(" {tag} "), Style::default().fg(Color::Black).bg(*col));
         }
+        if let Some(&(_, ticket, grip)) = grip_of.iter().find(|g| g.0 == li) {
+            app.grips.borrow_mut().push((r, ticket, grip));
+        }
+        // the ask's tag stays clear of the bid's and the countdown (both placed before it)
+        let mut r = r;
+        while is_ask && labelled.contains(&r) && r > plot.y {
+            r -= 1;
+        }
         buf.set_string(axis_x, r, format!(" {:<w$}", fmt_px(*px, app.digits), w = axis_w as usize - 1), Style::default().fg(Color::Black).bg(*col));
         labelled.push(r);
+        if is_price && countdown.is_some() {
+            // under the price, or above it on the last row
+            let cr = if r + 1 < plot.y + plot.height { r + 1 } else { r.saturating_sub(1) };
+            countdown_row = Some(cr);
+            labelled.push(cr);
+        }
     }
     // price axis
     let step = 3;
@@ -2811,7 +4067,9 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
         let px = hi - ((r as f64 * 2.0 + 1.0) / subs) * (hi - lo);
         buf.set_string(axis_x, y, format!(" {}", fmt_px(px, app.digits)), Style::default().fg(DIM));
     }
-    let geom = Geom { plot, per, cols: vis.to_vec(), lo, hi };
+    if let (Some(cr), Some(left)) = (countdown_row, &countdown) {
+        buf.set_string(axis_x, cr, format!(" {:<w$}", left, w = axis_w as usize - 1), Style::default().fg(Color::Gray).bg(Color::Rgb(50, 54, 62)));
+    }
     // ruler: from the locked point to the second point (or to the mouse while choosing it)
     let live_b = app.cross.filter(|_| app.ruler_b.is_none()).and_then(|(x, y)| geom.contains(x, y).then(|| geom.point_at(x, y)).flatten());
     if let (Some(a), Some(b)) = (app.ruler_a.filter(|_| app.cross_on), app.ruler_b.or(live_b)) {
@@ -2826,21 +4084,22 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
     if let Some((cx, cy)) = app.cross.filter(|_| app.cross_on).filter(|&(x, y)| x >= plot.x && x < axis_x && y >= plot.y && y < plot.y + plot.height) {
         let cx = plot.x + (cx - plot.x) / per * per; // snap to the candle
         let ch_col = Color::Rgb(150, 150, 150);
+        let empty = |c: &ratatui::buffer::Cell| (c.symbol() == " " || ((c.symbol() == "┈" || c.symbol() == "⣀") && c.fg == Color::White)) && c.bg == Color::Reset;
         for x in plot.x..axis_x {
             if let Some(c) = buf.cell_mut((x, cy)) {
-                if (c.symbol() == " " || c.symbol() == "┈") && c.bg == Color::Reset {
+                if empty(c) {
                     c.set_char('┄').set_fg(ch_col);
                 }
             }
         }
         for y in plot.y..plot.y + plot.height {
             if let Some(c) = buf.cell_mut((cx, y)) {
-                if (c.symbol() == " " || c.symbol() == "┈") && c.bg == Color::Reset {
+                if empty(c) {
                     c.set_char('┆').set_fg(ch_col);
                 }
             }
         }
-        let g = Geom { plot, per, cols: vec![], lo, hi };
+        let g = Geom { plot, per, cols: vec![], lo, hi, step: 0, wick_dx: 0, after: vec![] };
         buf.set_string(axis_x, cy, format!(" {:<w$}", fmt_px(g.price_at(cy), app.digits), w = axis_w as usize - 1), Style::default().fg(Color::Black).bg(Color::Gray));
     }
     // time axis
@@ -2876,10 +4135,225 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
             let s = human::fmt_time(b.t);
             let label = if daily { s.get(..10) } else { s.get(5..16) }.unwrap_or(&s).to_string();
             let x = (plot.x + i as u16 * per).min((axis_x).saturating_sub(label.len() as u16 + 2));
-            buf.set_string(x, ty, format!(" {label} "), Style::default().fg(Color::Black).bg(Color::Gray));
+            time_tag(buf, x, ty, &format!(" {label} "), Color::Gray, plot.x, axis_x);
+        }
+    }
+    // vertical drawings' times, then the pen's point (price and time), on the axes
+    let fmt_t = |t: i64| {
+        let s = human::fmt_time(t);
+        if daily { s.get(..10) } else { s.get(5..16) }.unwrap_or(&s).to_string()
+    };
+    for (x, t) in vlabels {
+        let label = format!(" {} ", fmt_t(t));
+        time_tag(buf, x.saturating_sub(label.len() as u16 / 2), ty, &label, PEN, plot.x, axis_x);
+    }
+    if let Some((x, y)) = pen_at {
+        if let Some((t, px)) = pen_pt {
+            buf.set_string(axis_x, y, format!(" {:<w$}", fmt_px(px, app.digits), w = axis_w as usize - 1), Style::default().fg(Color::Black).bg(PEN));
+            let label = format!(" {} ", fmt_t(t));
+            time_tag(buf, x.saturating_sub(label.len() as u16 / 2), ty, &label, PEN, plot.x, axis_x);
+        }
+        if let Some(c) = buf.cell_mut((x, y)) {
+            c.set_char('●').set_fg(Color::White).set_bg(Color::Reset);
         }
     }
     (plot.width, per, idx)
+}
+
+/// When the bar opened at `t` closes (MN1: the first of the next month).
+fn bar_end(t: i64, tf: usize) -> i64 {
+    match TF_SECS[tf] {
+        0 if TFS[tf] == "W1" => t + 7 * 86400,
+        0 => {
+            // civil date of t, then the 1st of the next month (Howard Hinnant's algorithm)
+            let days = t.div_euclid(86400);
+            let z = days + 719_468;
+            let era = z.div_euclid(146_097);
+            let doe = z - era * 146_097;
+            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let y = yoe + era * 400 + i64::from(m <= 2);
+            let (y, m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+            let (y2, m2) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+            let era = y2.div_euclid(400);
+            let yoe = y2 - era * 400;
+            let doy = (153 * m2 + 2) / 5;
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            (era * 146_097 + doe - 719_468) * 86400
+        }
+        s => t + s,
+    }
+}
+
+/// "04:59", "1:02:03", "2d 03:00"
+fn fmt_left(s: i64) -> String {
+    let (d, h, m, sec) = (s / 86400, s % 86400 / 3600, s % 3600 / 60, s % 60);
+    if d > 0 {
+        format!("{d}d {h:02}:{m:02}")
+    } else if h > 0 {
+        format!("{h}:{m:02}:{sec:02}")
+    } else {
+        format!("{m:02}:{sec:02}")
+    }
+}
+
+/// A highlighted time on the time axis, kept between `left` and `right`. The dim date labels it
+/// cuts through are blanked to its sides, so no half label ("┊11-2") is left next to it.
+fn time_tag(buf: &mut ratatui::buffer::Buffer, x: u16, y: u16, label: &str, bg: Color, left: u16, right: u16) {
+    let w = label.chars().count() as u16;
+    let x = x.min(right.saturating_sub(w)).max(left);
+    // a date label is "┊MM-DD HH:MM" in dim text: one cut on its right loses its start, so blank
+    // up to the next label's ┊; one cut on its left keeps its ┊, so blank back to and with it
+    let dim = |c: &ratatui::buffer::Cell| c.fg == DIM && c.bg == Color::Reset;
+    let mut r = x + w;
+    if buf.cell((r, y)).is_some_and(|c| dim(c) && c.symbol() != " " && c.symbol() != "┊") {
+        while r < right && buf.cell((r, y)).is_some_and(|c| dim(c) && c.symbol() != "┊") {
+            buf[(r, y)].set_char(' ');
+            r += 1;
+        }
+    }
+    let mut l = x;
+    if l > left && buf.cell((l - 1, y)).is_some_and(|c| dim(c) && c.symbol() != " ") {
+        while l > left && buf.cell((l - 1, y)).is_some_and(dim) {
+            l -= 1;
+            let start = buf[(l, y)].symbol() == "┊";
+            buf[(l, y)].set_char(' ');
+            if start {
+                break;
+            }
+        }
+    }
+    buf.set_string(x, y, label, Style::default().fg(Color::Black).bg(bg));
+}
+
+/// Draw the symbol's drawings and the pen's preview. Returns the horizontal lines (for the price
+/// axis labels, drawn with the other lines) and the vertical lines' (column, time) for the time
+/// axis. Records which drawing each cell shows, for a right-click to remove it.
+fn draw_drawings(buf: &mut ratatui::buffer::Buffer, app: &App, g: &Geom, start: usize, group: usize, pen_at: Option<(u16, u16)>) -> (Vec<PriceLine>, Vec<(u16, i64)>) {
+    let plot = g.plot;
+    let (lo, hi) = (g.lo, g.hi);
+    let mut hlines = vec![];
+    let mut vlabels = vec![];
+    let mut drawn = app.drawn.borrow_mut();
+    drawn.clear();
+    if app.bars.is_empty() || hi <= lo {
+        return (hlines, vlabels);
+    }
+    let step = g.step.max(1);
+    let bars = &app.bars;
+    // before the loaded history: count back with the bars' average spacing (it includes nights
+    // and weekends, unlike the timeframe's length), so the estimate moves little when older bars
+    // load
+    let avg = if bars.len() > 1 { ((bars[bars.len() - 1].t - bars[0].t) as f64 / (bars.len() - 1) as f64).max(1.0) } else { step as f64 };
+    // column of the candle holding time `t`, in cells from the plot's left edge (fractional,
+    // and possibly off screen either side)
+    let col_of = |t: i64| -> f64 {
+        let k = bars.partition_point(|b| b.t <= t) as i64 - 1;
+        let k = if k < 0 {
+            -(bars[0].t.saturating_sub(t) as f64 / avg).ceil()
+        } else if k as usize == bars.len() - 1 {
+            k as f64 + (t.saturating_sub(bars[k as usize].t) / step) as f64
+        } else if t >= bars[k as usize].t.saturating_add(step) {
+            // in a gap (a weekend, a session break): a point placed in the empty margin before
+            // that bar existed was meant for the next bar, so it stays there
+            (k + 1) as f64
+        } else {
+            k as f64
+        };
+        (k - start as f64) / group as f64 * g.per as f64 + g.wick_dx as f64 + 0.5
+    };
+    let dot = |(t, p): draw::Pt| -> (f64, f64) { (col_of(t) * 2.0 - 0.5, (hi - p) / (hi - lo) * plot.height as f64 * 4.0 - 0.5) };
+    let free = |s: &str| s == " " || s == "˙" || s == ".";
+    let mut list: Vec<(usize, draw::Drawing)> = app.drawings.iter().cloned().enumerate().collect();
+    if let (Some(pen), Some(pt)) = (app.pen, pen_at.and_then(|(x, y)| g.point_any(x, y))) {
+        let d = match (pen.tool.points(), pen.first) {
+            (2, Some(a)) => Some(draw::Drawing::new(pen.tool, a, Some(pt))),
+            (2, None) if !pen.tool.sized() => None,
+            _ => Some(draw::Drawing::new(pen.tool, pt, None)),
+        };
+        list.extend(d.map(|d| (usize::MAX, d)));
+    }
+    let right = plot.x + plot.width;
+    for (k, d) in list {
+        let col = match app.pick_target == Some(k) {
+            true if app.moving => MOVING,
+            true if app.alerting => ALERT,
+            true => ERASE,
+            false if d.alert.is_some() => ALERT,
+            false => PEN,
+        };
+        match d.tool {
+            Tool::HLine => {
+                let p = d.a.1;
+                if p < lo || p > hi {
+                    continue;
+                }
+                let r = (((((hi - p) / (hi - lo)) * plot.height as f64 * 2.0).floor() as i64 | 1) / 2).clamp(0, plot.height as i64 - 1) as u16;
+                for x in plot.x..right {
+                    if let Some(c) = buf.cell_mut((x, plot.y + r)) {
+                        if free(c.symbol()) {
+                            c.set_char('─').set_fg(col);
+                            drawn.insert((x, plot.y + r), k);
+                        }
+                    }
+                }
+                hlines.push((p, col, '─', if d.alert.is_some() { "🔔".into() } else { String::new() }));
+            }
+            Tool::VLine => {
+                let cx = col_of(d.a.0).floor();
+                if cx < 0.0 || cx >= plot.width as f64 {
+                    continue;
+                }
+                let x = plot.x + cx as u16;
+                for y in plot.y..plot.y + plot.height {
+                    if let Some(c) = buf.cell_mut((x, y)) {
+                        if free(c.symbol()) {
+                            c.set_char('│').set_fg(col);
+                            drawn.insert((x, y), k);
+                        }
+                    }
+                }
+                vlabels.push((x, d.a.0));
+            }
+            tool => {
+                let mut dots = draw::Dots::new(plot.width, plot.height);
+                let a = dot(d.a);
+                draw::raster(&mut dots, tool, a, d.b.map(dot).unwrap_or(a));
+                for ((cx, cy), ch) in dots.cells() {
+                    let pos = (plot.x + cx, plot.y + cy);
+                    let Some(c) = buf.cell_mut(pos) else { continue };
+                    let old = c.symbol().chars().next().unwrap_or(' ') as u32;
+                    let ch = if (0x2800..=0x28ff).contains(&old) { char::from_u32(old | ch as u32).unwrap_or(ch) } else if free(c.symbol()) { ch } else { continue };
+                    c.set_char(ch).set_fg(col);
+                    drawn.insert(pos, k);
+                }
+            }
+        }
+    }
+    drawn.retain(|_, k| *k != usize::MAX);
+    // the account's trades on this symbol, from the history: ▲ buy deals, ▼ sell deals, at the
+    // deal's price (entries and exits alike, as MT5 marks them)
+    if app.show[SHOW_TRADES] {
+        for d in app.history.iter().filter(|d| d["symbol"].as_str() == Some(app.symbol.as_str())) {
+            let (Some(t), Some(p)) = (d["time"].as_i64(), d["price"].as_f64().filter(|p| *p > 0.0 && *p >= lo && *p <= hi)) else { continue };
+            let (ch, col) = match d["side"].as_str() {
+                Some("BUY") => ('▲', BUY_ARROW),
+                Some("SELL") => ('▼', DOWN),
+                _ => continue,
+            };
+            let cx = col_of(t).floor();
+            if cx < 0.0 || cx >= plot.width as f64 {
+                continue;
+            }
+            let row = (((hi - p) / (hi - lo)) * plot.height as f64).floor().clamp(0.0, plot.height as f64 - 1.0) as u16;
+            if let Some(c) = buf.cell_mut((plot.x + cx as u16, plot.y + row)) {
+                c.set_char(ch).set_fg(col).set_bg(Color::Reset);
+            }
+        }
+    }
+    (hlines, vlabels)
 }
 
 /// "2d 3h", "45m"
@@ -3192,6 +4666,78 @@ fn draw_ea_tab(f: &mut Frame, area: Rect, app: &mut App, block: Block) {
 }
 
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
+    let fresh_error = app.status.as_ref().is_some_and(|(_, err, at)| *err && at.elapsed() < Duration::from_secs(10));
+    if app.moving && !fresh_error {
+        let key = |k: &str| Span::styled(format!(" {k} "), Style::default().fg(Color::Black).bg(DIM));
+        let mut spans = vec![Span::styled(" ✥ Move ", Style::default().fg(Color::Black).bg(MOVING).add_modifier(Modifier::BOLD)), Span::raw("  ")];
+        if app.grab.is_some() {
+            spans.extend([key("move the mouse"), Span::raw(" or "), key("←→↑↓"), Span::raw(" (⇧ ×5)  then "), key("click"), Span::raw(" / "), key("Enter"), Span::raw(" put down  "), key("Esc"), Span::raw(" put back")]);
+        } else {
+            spans.extend([key("click"), Span::raw(" a drawing (yellow under the mouse) or drag it, or "), key("←→"), Span::raw(" pick "), key("Enter"), Span::raw(" take  "), key("u"), Span::raw(" undo  "), key("Esc"), Span::raw(" done")]);
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
+    if app.erasing && app.alerting && !fresh_error {
+        let key = |k: &str| Span::styled(format!(" {k} "), Style::default().fg(Color::Black).bg(DIM));
+        let spans = vec![
+            Span::styled(" 🔔 Alert ", Style::default().fg(Color::Black).bg(ALERT).add_modifier(Modifier::BOLD)),
+            Span::raw("  "),
+            key("click"),
+            Span::raw(" a horizontal or trend line to arm / disarm (notifies once when the price crosses it)  or  "),
+            key("←→"),
+            Span::raw(" pick "),
+            key("Enter"),
+            Span::raw("  "),
+            key("Esc"),
+            Span::raw(" done"),
+        ];
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
+    if app.erasing && !fresh_error {
+        let key = |k: &str| Span::styled(format!(" {k} "), Style::default().fg(Color::Black).bg(DIM));
+        let spans = vec![
+            Span::styled(" ⌫ Eraser ", Style::default().fg(Color::Black).bg(ERASE).add_modifier(Modifier::BOLD)),
+            Span::raw("  "),
+            key("click"),
+            Span::raw(" a drawing (red under the mouse)  or  "),
+            key("←→"),
+            Span::raw(" pick "),
+            key("Enter"),
+            Span::raw(" erase  "),
+            key("u"),
+            Span::raw(" undo  "),
+            key("Esc"),
+            Span::raw(" done"),
+        ];
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
+    if let Some(p) = app.pen.filter(|_| !fresh_error) {
+        let what = match (p.tool.points(), p.first) {
+            _ if p.tool.sized() && p.first.is_none() => "centre",
+            _ if p.tool.sized() => "size (the centre again: standard size)",
+            (2, None) => "first point",
+            (2, Some(_)) => "second point",
+            _ => "where it goes",
+        };
+        let key = |k: &str| Span::styled(format!(" {k} "), Style::default().fg(Color::Black).bg(DIM));
+        let spans = vec![
+            Span::styled(format!(" ✎ {} ", p.tool.name()), Style::default().fg(Color::Black).bg(PEN).add_modifier(Modifier::BOLD)),
+            Span::raw(format!("  {what}:  ")),
+            key("click"),
+            Span::raw("  or  "),
+            key("←→↑↓"),
+            Span::raw(" move (⇧ ×5)  "),
+            key("Enter"),
+            Span::raw(" place  "),
+            key("Esc"),
+            Span::raw(" cancel"),
+        ];
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
     if let Some((s, err, at)) = &app.status {
         if at.elapsed() < Duration::from_secs(if *err { 30 } else { 10 }) {
             f.render_widget(Paragraph::new(Span::styled(format!(" {s}"), Style::default().fg(if *err { DOWN } else { UP }))), area);
@@ -3199,7 +4745,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         }
     }
     let mut spans = vec![];
-    let keys: [(&str, &str); 16] = [
+    let keys: [(&str, &str); 17] = [
         ("b/s", "buy/sell"),
         ("1-9", "timeframe"),
         ("a", "accounts"),
@@ -3212,6 +4758,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         ("↑↓", "height"),
         ("←→", "scroll"),
         ("x", "crosshair · click: measure"),
+        ("d", "draw"),
         ("Home", "reset view"),
         ("Tab", "focus"),
         ("r", "reload"),
@@ -3308,5 +4855,25 @@ async fn verify(c: &Creds, argv: &[String], desc: &str, v: &Value) -> (String, b
             let name = v.get("retcode_name").and_then(Value::as_str).unwrap_or("done");
             (format!("✓ {desc}: {name}"), true)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bar_end, fmt_left};
+
+    #[test]
+    fn candle_close_times() {
+        // H1 bar at 2026-12-01 10:00 closes at 11:00
+        assert_eq!(bar_end(1_796_119_200, 4), 1_796_119_200 + 3600);
+        // MN1: 2026-12-01 → 2027-01-01, 2027-02-01 → 2027-03-01, 2028-02-01 → 2028-03-01 (leap)
+        assert_eq!(bar_end(1_796_083_200, 8), 1_798_761_600);
+        assert_eq!(bar_end(1_801_440_000, 8), 1_803_859_200);
+        assert_eq!(bar_end(1_832_976_000, 8), 1_835_481_600);
+        // W1
+        assert_eq!(bar_end(1_796_083_200, 7), 1_796_083_200 + 7 * 86400);
+        assert_eq!(fmt_left(299), "04:59");
+        assert_eq!(fmt_left(3723), "1:02:03");
+        assert_eq!(fmt_left(2 * 86400 + 3 * 3600), "2d 03:00");
     }
 }

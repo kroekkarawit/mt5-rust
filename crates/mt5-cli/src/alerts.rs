@@ -27,6 +27,7 @@ pub const EVENTS: &[(&str, &str, bool)] = &[
     ("trail", "EA moved a trailing stop", false),
     ("ea_error", "EA rejected, failed, paused or hit its daily loss lock", true),
     ("disconnect", "connection lost for a while, and back again", true),
+    ("price", "price crossed a line with an alert on it (✎ Draw → 🔔 Alert)", true),
 ];
 pub const CHANNELS: &[&str] = &["telegram", "discord", "mac"];
 

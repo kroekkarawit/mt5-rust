@@ -25,13 +25,15 @@ use serde_json::{json, Value};
 
 use crate::{accounts, human, Ctx, Out};
 
+mod script;
+
 const COMMENT: &str = "ThreeCandle";
 const M1: Timeframe = Timeframe(1);
 const H1: Timeframe = Timeframe(0x4001);
 
 #[derive(Subcommand, Clone)]
 pub enum EaCmd {
-    /// Start an EA in the background session (only `threecandle` for now)
+    /// Start an EA in the background session: `threecandle`, or an imported script by name
     Start {
         strategy: String,
         #[arg(long, default_value = "XAUUSD")]
@@ -51,6 +53,24 @@ pub enum EaCmd {
         /// Paper mode: every decision is made and logged, no order is sent
         #[arg(long)]
         dry_run: bool,
+        /// A script input: --set fast=12 --set use_filter=off (`mt5 ea scripts` lists them)
+        #[arg(long = "set")]
+        set: Vec<String>,
+    },
+    /// Run the safety checklist on an .eas script (nothing is imported)
+    Check { file: PathBuf },
+    /// Check an .eas script and keep it for `ea start <name>` / `ea backtest <name>`
+    Import {
+        file: PathBuf,
+        /// Swap a different script already imported under the same name
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Imported scripts, with their inputs
+    Scripts {
+        /// Delete an imported script
+        #[arg(long)]
+        remove: Option<String>,
     },
     /// Stop EAs (all, or one id). The open trade stays open with its SL unless --close.
     Stop {
@@ -63,6 +83,16 @@ pub enum EaCmd {
     Resume { id: String },
     /// EAs of this account: settings, state, open trade
     List,
+    /// An EA's settings that can be changed, with their current values and limits
+    Inputs { id: String },
+    /// Change an EA's settings: `mt5 ea set threecandle-xauusdc sl_atr=2 lots=0.02`. A running EA
+    /// restarts on the new values (its open trade and record stay).
+    Set {
+        id: String,
+        /// key=value pairs (`mt5 ea inputs <id>` lists the keys)
+        #[arg(required = true)]
+        values: Vec<String>,
+    },
     /// Last lines of an EA's log
     Logs {
         id: Option<String>,
@@ -90,6 +120,86 @@ pub enum EaCmd {
     },
 }
 
+// ---------------------------------------------------------------- settings people may change
+
+/// One changeable setting: key, label, kind ("float" | "int" | "bool"), limits.
+struct Input {
+    key: &'static str,
+    label: &'static str,
+    kind: &'static str,
+    min: f64,
+    max: f64,
+}
+
+/// The first `HOST_INPUTS` of [`INPUTS`] are the host's limits (any EA, scripts included).
+const HOST_INPUTS: usize = 5;
+
+/// What `ea set` may change: risk limits (any EA), then the strategy's own parameters.
+const INPUTS: &[Input] = &[
+    Input { key: "lots", label: "Lots per trade", kind: "float", min: 0.01, max: 100.0 },
+    Input { key: "max_lots", label: "Refuse orders above (lots)", kind: "float", min: 0.01, max: 100.0 },
+    Input { key: "daily_loss", label: "Daily loss stop (% of equity)", kind: "float", min: 0.1, max: 100.0 },
+    Input { key: "max_spread", label: "Skip entries when spread above", kind: "float", min: 0.0, max: 1e9 },
+    Input { key: "dry_run", label: "Dry run (no orders)", kind: "bool", min: 0.0, max: 1.0 },
+    Input { key: "sl_atr", label: "Minimum stop (× ATR)", kind: "float", min: 0.1, max: 20.0 },
+    Input { key: "trail_start_atr", label: "Trailing starts at profit (× ATR)", kind: "float", min: 0.1, max: 50.0 },
+    Input { key: "trail_step_atr", label: "Trailing distance (× ATR)", kind: "float", min: 0.1, max: 50.0 },
+    Input { key: "atr_period", label: "ATR period (bars)", kind: "int", min: 2.0, max: 500.0 },
+    Input { key: "use_ema", label: "EMA trend filter", kind: "bool", min: 0.0, max: 1.0 },
+    Input { key: "ema_period", label: "EMA period (bars)", kind: "int", min: 2.0, max: 1000.0 },
+    Input { key: "use_structure", label: "Market structure filter", kind: "bool", min: 0.0, max: 1.0 },
+    Input { key: "swing_lookback", label: "Swing lookback (bars)", kind: "int", min: 2.0, max: 500.0 },
+    Input { key: "range_lookback", label: "Range lookback (bars)", kind: "int", min: 2.0, max: 500.0 },
+    Input { key: "min_displace_atr", label: "Minimum breakout (× ATR)", kind: "float", min: 0.0, max: 20.0 },
+    Input { key: "htf_days", label: "Daily trend EMA (days, 0 = off)", kind: "int", min: 0.0, max: 365.0 },
+];
+
+/// Current values of every input (settings fields and strategy params side by side).
+fn input_values(s: &Settings) -> serde_json::Map<String, Value> {
+    let mut m = serde_json::to_value(&s.params).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default();
+    for (k, v) in [("lots", json!(s.lots)), ("max_lots", json!(s.max_lots)), ("daily_loss", json!(s.daily_loss)), ("max_spread", json!(s.max_spread)), ("dry_run", json!(s.dry_run))] {
+        m.insert(k.into(), v);
+    }
+    m
+}
+
+/// Apply `key=value` pairs to a copy of the settings; every value is checked against its input.
+fn apply_inputs(s: &Settings, pairs: &[String]) -> Result<Settings> {
+    let mut vals = input_values(s);
+    for p in pairs {
+        let (k, v) = p.split_once('=').with_context(|| format!("{p:?}: expected key=value"))?;
+        let (k, v) = (k.trim(), v.trim());
+        let inp = INPUTS.iter().find(|i| i.key == k).with_context(|| format!("unknown setting {k:?}; one of: {}", INPUTS.iter().map(|i| i.key).collect::<Vec<_>>().join(", ")))?;
+        let val = match inp.kind {
+            "bool" => json!(match v.to_lowercase().as_str() {
+                "true" | "on" | "yes" | "1" => true,
+                "false" | "off" | "no" | "0" => false,
+                _ => bail!("{k}: on or off, not {v:?}"),
+            }),
+            kind => {
+                let x: f64 = v.parse().ok().filter(|x: &f64| x.is_finite()).with_context(|| format!("{k}: a number, not {v:?}"))?;
+                if x < inp.min || x > inp.max || (kind == "int" && x.fract() != 0.0) {
+                    bail!("{k}: {} from {} to {}, not {v}", if kind == "int" { "a whole number" } else { "a number" }, inp.min, inp.max);
+                }
+                if kind == "int" { json!(x as i64) } else { json!(x) }
+            }
+        };
+        vals.insert(k.into(), val);
+    }
+    let f = |k: &str| vals.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+    let mut out = s.clone();
+    out.lots = f("lots");
+    out.max_lots = f("max_lots");
+    out.daily_loss = f("daily_loss");
+    out.max_spread = f("max_spread");
+    out.dry_run = vals.get("dry_run").and_then(Value::as_bool).unwrap_or(s.dry_run);
+    if out.lots > out.max_lots {
+        bail!("lots {} is above max_lots {}", out.lots, out.max_lots);
+    }
+    out.params = serde_json::from_value(Value::Object(vals)).context("strategy parameters")?;
+    Ok(out)
+}
+
 // ---------------------------------------------------------------- persisted state
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -106,6 +216,9 @@ struct Settings {
     dry_run: bool,
     #[serde(default)]
     params: Params,
+    /// set for an EA that runs an imported script (`strategy` = its name)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script: Option<script::ScriptRef>,
     enabled: bool,
     created: i64,
 }
@@ -128,6 +241,9 @@ struct RunState {
     profit: f64,
     #[serde(default)]
     last_decision: Option<String>,
+    /// a script's own `ctx.state`
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    script_state: Value,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -338,6 +454,23 @@ struct Runner<'a> {
     last_settle_try: Option<Instant>,
     /// the bar's evaluation was put off (spread, rejection, data not ready): try again after this
     retry_at: Option<Instant>,
+    /// order comment, also how a sent order's position is recognised
+    comment: String,
+    script: Option<ScriptRt>,
+}
+
+/// A running script: its sandboxed instance and the closed bars it sees.
+struct ScriptRt {
+    inst: mt5_script::Instance,
+    name: String,
+    tf: Timeframe,
+    tf_ms: i64,
+    history: usize,
+    bars: mt5_script::Bars,
+    /// last script error logged (the same one is not logged every tick)
+    last_err: Option<String>,
+    /// an entry the server refused this bar: (bar, side, sl, tp), tried again within the window
+    pending: Option<(i64, i8, f64, Option<f64>)>,
 }
 
 /// Entries only this long into the H1 bar (the strategy and the backtest enter at its open).
@@ -347,7 +480,27 @@ impl<'a> Runner<'a> {
     async fn new(host: &'a Arc<Host>, c: &'a Arc<Client>, sv: &'a mut Saved, live: &'a Arc<StdMutex<Live>>) -> Result<Runner<'a>> {
         let sym = c.symbol(&sv.settings.symbol).await?;
         c.subscribe_ticks(&[&sym.name]).await?;
-        let (series, _) = load_series(c, &sym.name, &sv.settings.params, None).await?;
+        let (series, rt) = match sv.settings.script.clone() {
+            None => (load_series(c, &sym.name, &sv.settings.params, None).await?.0, None),
+            Some(r) => {
+                let s = script::load(&r.name, Some(&r.sha256))?;
+                let point = 10f64.powi(-(sym.digits as i32));
+                let mut inst = s.instantiate(&r.inputs, mt5_script::Symbol { name: sym.name.clone(), digits: sym.digits, point }).map_err(|e| anyhow::anyhow!("{e}"))?;
+                if !sv.state.script_state.is_null() {
+                    if let Err(e) = inst.set_state(&sv.state.script_state) {
+                        host.log(&sv.settings.id, &format!("saved script state not usable ({e}); starting with an empty one"));
+                    }
+                }
+                let tf = script::mt5_tf(s.meta.timeframe);
+                let (candles, _) = script_bars(c, &sym.name, tf, s.meta.history, None).await?;
+                let rt = ScriptRt { inst, name: r.name, tf, tf_ms: s.meta.timeframe.ms(), history: s.meta.history, bars: mt5_script::Bars::new(&candles), last_err: None, pending: None };
+                (Series::new(vec![], &sv.settings.params), Some(rt))
+            }
+        };
+        let comment: String = match &rt {
+            Some(r) => format!("EAS {}", r.name).chars().take(31).collect(),
+            None => COMMENT.into(),
+        };
         let a = c.account().await?;
         live.lock().unwrap().symbol = Some(sym.name.clone());
         live.lock().unwrap().error = None;
@@ -365,6 +518,8 @@ impl<'a> Runner<'a> {
             gone_since: None,
             last_settle_try: None,
             retry_at: None,
+            comment,
+            script: rt,
         })
     }
 
@@ -417,7 +572,7 @@ impl<'a> Runner<'a> {
         if let Some(sent) = st.awaiting_fill {
             let hit = positions
                 .iter()
-                .filter(|p| p.symbol == self.symbol && (Some(p.ticket) == st.ticket || p.comment.starts_with(COMMENT)))
+                .filter(|p| p.symbol == self.symbol && (Some(p.ticket) == st.ticket || p.comment.starts_with(&self.comment)))
                 .max_by_key(|p| p.time_open);
             if let Some(p) = hit {
                 st.ticket = Some(p.ticket);
@@ -517,6 +672,10 @@ impl<'a> Runner<'a> {
             st.locked = false;
             self.save();
         }
+        if self.script.is_some() {
+            self.daily_loss(mine.as_ref(), equity).await;
+            return self.script_tick(q, mine.as_ref(), equity).await;
+        }
 
         // trailing stop on the EA's trade
         let k = self.series.bars.len() - 1;
@@ -542,31 +701,7 @@ impl<'a> Runner<'a> {
             }
         }
 
-        // daily loss limit
-        let st = &self.sv.state;
-        // while a closed trade is unsettled its profit is in neither balance nor floating P/L
-        let settled = self.gone_since.is_none();
-        if settled && set.daily_loss > 0.0 && st.day_start_equity > 0.0 && equity <= st.day_start_equity * (1.0 - set.daily_loss / 100.0) {
-            if !st.locked {
-                self.sv.state.locked = true;
-                self.save();
-                self.log(&format!("daily loss limit: equity {equity:.2} is {:.1}% below the day's start {:.2}; no new trades today", set.daily_loss, self.sv.state.day_start_equity));
-            }
-            if let Some(pos) = mine.as_ref().filter(|_| !set.dry_run) {
-                if self.may_try() {
-                    let t = pos.ticket;
-                    let r = self.host.trade(self.c, set.live, move |c| async move { c.close_position(t, None).await }).await;
-                    self.log(&format!(
-                        "daily loss limit: closing #{t}: {}",
-                        match r {
-                            Ok(r) if r.ok => "done".to_string(),
-                            Ok(r) => format!("{} {}", r.retcode_name, r.comment),
-                            Err(e) => format!("{e:#}"),
-                        }
-                    ));
-                }
-            }
-        }
+        self.daily_loss(mine.as_ref(), equity).await;
 
         // once per H1 bar
         // `now` is the tick's time on the broker's clock, like the bar times (not this computer's)
@@ -660,6 +795,220 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
+    /// Daily loss limit: lock new entries for the day and close the EA's trade.
+    async fn daily_loss(&mut self, mine: Option<&mt5_client::Position>, equity: f64) {
+        let set = self.sv.settings.clone();
+        let st = &self.sv.state;
+        // while a closed trade is unsettled its profit is in neither balance nor floating P/L
+        let settled = self.gone_since.is_none();
+        if settled && set.daily_loss > 0.0 && st.day_start_equity > 0.0 && equity <= st.day_start_equity * (1.0 - set.daily_loss / 100.0) {
+            if !st.locked {
+                self.sv.state.locked = true;
+                self.save();
+                self.log(&format!("daily loss limit: equity {equity:.2} is {:.1}% below the day's start {:.2}; no new trades today", set.daily_loss, self.sv.state.day_start_equity));
+            }
+            if let Some(pos) = mine.filter(|_| !set.dry_run) {
+                if self.may_try() {
+                    let t = pos.ticket;
+                    let r = self.host.trade(self.c, set.live, move |c| async move { c.close_position(t, None).await }).await;
+                    self.log(&format!(
+                        "daily loss limit: closing #{t}: {}",
+                        match r {
+                            Ok(r) if r.ok => "done".to_string(),
+                            Ok(r) => format!("{} {}", r.retcode_name, r.comment),
+                            Err(e) => format!("{e:#}"),
+                        }
+                    ));
+                }
+            }
+        }
+    }
+
+    /// The script's log lines and an error (each distinct error once) into the EA log.
+    fn script_logs(&mut self, err: Option<String>) {
+        let Some(rt) = self.script.as_mut() else { return };
+        let lines = rt.inst.take_logs();
+        let new_err = err.filter(|e| rt.last_err.as_ref() != Some(e));
+        if let Some(e) = &new_err {
+            rt.last_err = Some(e.clone());
+        }
+        for l in lines {
+            self.log(&format!("script: {l}"));
+        }
+        if let Some(e) = new_err {
+            self.log(&format!("script error (no order sent): {e}"));
+        }
+    }
+
+    /// One tick for a script EA: `manage` while in a trade, `on_bar` once per closed bar.
+    async fn script_tick(&mut self, q: &Quote, mine: Option<&mt5_client::Position>, equity: f64) -> Result<()> {
+        use mt5_script::{Decision, Snapshot};
+        let set = self.sv.settings.clone();
+        let now = q.time_ms;
+        let pos = mine.map(|p| mt5_script::Position {
+            side: if p.side == "BUY" { mt5_script::Side::Buy } else { mt5_script::Side::Sell },
+            entry: p.price_open,
+            sl: (p.sl > 0.0).then_some(p.sl),
+            tp: (p.tp > 0.0).then_some(p.tp),
+            opened_ms: p.time_open as i64 * 1000,
+        });
+
+        // manage the open trade on every tick
+        if let (Some(p), Some(rt)) = (mine, self.script.as_mut()) {
+            if rt.inst.has_manage() && !self.sv.state.locked {
+                let snap = Snapshot { bars: &rt.bars, closed: rt.bars.len(), now_ms: now, bid: q.bid, ask: q.ask, position: pos.clone(), equity, can_open: false };
+                match rt.inst.manage(&snap) {
+                    Ok(d) => {
+                        self.script_logs(None);
+                        self.script_act(d, p).await;
+                    }
+                    Err(e) => self.script_logs(Some(e.to_string())),
+                }
+                self.sv.state.script_state = self.script.as_ref().map(|r| r.inst.state()).unwrap_or_default();
+            }
+        }
+
+        // once per closed bar of the script's timeframe
+        let Some(rt) = self.script.as_ref() else { return Ok(()) };
+        let (tf, tf_ms, history, tf_name) = (rt.tf, rt.tf_ms, rt.history, rt.inst.timeframe().name());
+        let bar = now.div_euclid(tf_ms);
+        if self.sv.state.last_hour == Some(bar) || self.retry_at.is_some_and(|t| Instant::now() < t) {
+            return Ok(());
+        }
+        let late = now - bar * tf_ms;
+        let window = ENTRY_WINDOW_MS.min(tf_ms / 2);
+        if self.sv.state.last_hour.is_none() && !set.dry_run {
+            self.sv.state.last_hour = Some(bar);
+            self.save();
+            self.log(&format!("waiting for the next {tf_name} bar"));
+            return Ok(());
+        }
+        let retry = |me: &mut Self, why: &str| {
+            if late < window {
+                me.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                me.live.lock().unwrap().last_decision = Some(format!("waiting: {why}"));
+            } else {
+                me.retry_at = None;
+                me.sv.state.last_hour = Some(bar);
+                me.decision(&format!("bar {}: skipped ({why})", human::fmt_time((bar - 1) * tf_ms / 1000)));
+            }
+        };
+        // an entry the server refused a moment ago: send it again, do not ask the script twice
+        if let Some((b, side, sl, tp)) = self.script.as_mut().and_then(|r| r.pending.take()) {
+            if b == bar && late < window && mine.is_none() && !self.sv.state.locked {
+                if !self.place_order(side, sl, tp, q, None).await? {
+                    if let Some(r) = self.script.as_mut() {
+                        r.pending = Some((b, side, sl, tp));
+                    }
+                    self.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                } else {
+                    self.retry_at = None;
+                }
+                return Ok(());
+            }
+        }
+        let (candles, newest) = match script_bars(self.c, &self.symbol, tf, history, Some(bar * tf_ms)).await {
+            Ok(x) => x,
+            Err(e) => {
+                retry(self, &format!("{tf_name} bars: {e:#}"));
+                return Ok(());
+            }
+        };
+        if newest < bar * tf_ms && late < 2 * 60_000.min(tf_ms / 2) {
+            retry(self, &format!("{tf_name} bar not final yet"));
+            return Ok(());
+        }
+        let last = *candles.last().context("no closed bars")?;
+        if late >= window && !set.dry_run {
+            self.sv.state.last_hour = Some(bar);
+            self.decision(&format!("bar {}: skipped ({} min into the bar)", human::fmt_time(last.t / 1000), late / 60_000));
+            return Ok(());
+        }
+        let st = &self.sv.state;
+        let blocked = if st.locked {
+            Some("daily loss lock")
+        } else if now < st.pause_until {
+            Some("loss cooldown")
+        } else if mine.is_some() || st.awaiting_fill.is_some() || st.ticket.is_some() {
+            Some("trade open")
+        } else {
+            None
+        };
+        if blocked.is_none() && set.max_spread > 0.0 && q.ask - q.bid > set.max_spread {
+            retry(self, &format!("spread {:.3} > {}", q.ask - q.bid, set.max_spread));
+            return Ok(());
+        }
+        self.retry_at = None;
+        self.sv.state.last_hour = Some(bar);
+        let rt = self.script.as_mut().expect("script runner");
+        rt.bars = mt5_script::Bars::new(&candles);
+        let snap = Snapshot { bars: &rt.bars, closed: rt.bars.len(), now_ms: now, bid: q.bid, ask: q.ask, position: pos, equity, can_open: blocked.is_none() };
+        let d = rt.inst.on_bar(&snap);
+        self.sv.state.script_state = rt.inst.state();
+        let head = format!("bar {} closed {}", human::fmt_time(last.t / 1000), last.c);
+        let d = match d {
+            Ok(d) => {
+                self.script_logs(None);
+                d
+            }
+            Err(e) => {
+                self.script_logs(Some(e.to_string()));
+                self.decision(&format!("{head}: script error"));
+                return Ok(());
+            }
+        };
+        let text = match &d {
+            Decision::None => blocked.map(|b| format!("nothing ({b})")).unwrap_or_else(|| "nothing".into()),
+            Decision::Open { side, sl, tp } => format!("{side:?} signal, SL {sl}{}", tp.map(|t| format!(" TP {t}")).unwrap_or_default()),
+            Decision::Close => "close".into(),
+            Decision::Modify { sl, tp } => format!("modify SL {sl:?} TP {tp:?}"),
+        };
+        self.decision(&format!("{head}: {text}"));
+        match (d, mine) {
+            (Decision::Open { side, sl, tp }, None) if blocked.is_none() => {
+                let dir = side.dir();
+                if !self.place_order(dir, sl, tp, q, None).await? && late < window {
+                    if let Some(r) = self.script.as_mut() {
+                        r.pending = Some((bar, dir, sl, tp));
+                    }
+                    self.sv.state.last_hour = Some(bar - 1);
+                    self.retry_at = Some(Instant::now() + Duration::from_secs(10));
+                }
+            }
+            (d @ (Decision::Close | Decision::Modify { .. }), Some(p)) => self.script_act(d, p).await,
+            _ => {}
+        }
+        self.save();
+        Ok(())
+    }
+
+    /// Carry out a script's close / modify on the EA's trade (nothing in dry run).
+    async fn script_act(&mut self, d: mt5_script::Decision, p: &mt5_client::Position) {
+        use mt5_script::Decision;
+        let set = self.sv.settings.clone();
+        let t = p.ticket;
+        let point = 10f64.powi(-(self.digits as i32));
+        match d {
+            Decision::Close => {
+                if set.dry_run || !self.may_try() {
+                    return;
+                }
+                let r = self.host.trade(self.c, set.live, move |c| async move { c.close_position(t, None).await }).await;
+                self.log(&format!("script closes #{t}: {}", trade_text(r)));
+            }
+            Decision::Modify { sl, tp } => {
+                let sl = sl.map(|x| round(x, self.digits)).filter(|x| (x - p.sl).abs() >= point / 2.0);
+                let tp = tp.map(|x| round(x, self.digits)).filter(|x| (x - p.tp).abs() >= point / 2.0);
+                if (sl.is_none() && tp.is_none()) || set.dry_run || !self.may_try() {
+                    return;
+                }
+                let r = self.host.trade(self.c, set.live, move |c| async move { c.modify_position(t, sl, tp).await }).await;
+                self.log(&format!("script moves #{t}{}{}: {}", sl.map(|x| format!(" SL {} → {x}", p.sl)).unwrap_or_default(), tp.map(|x| format!(" TP {} → {x}", p.tp)).unwrap_or_default(), trade_text(r)));
+            }
+            _ => {}
+        }
+    }
+
     fn decision(&mut self, msg: &str) {
         self.live.lock().unwrap().last_decision = Some(msg.to_string());
         self.sv.state.last_decision = Some(msg.to_string());
@@ -678,30 +1027,45 @@ impl<'a> Runner<'a> {
 
     /// Send the entry. `Ok(false)` = the server refused it (nothing opened, may retry).
     async fn place(&mut self, side: i8, k: usize, q: &Quote) -> Result<bool> {
+        let entry = if side > 0 { q.ask } else { q.bid };
+        let sl = self.series.initial_sl(k, side, entry, &self.sv.settings.params);
+        self.place_order(side, sl, None, q, Some(self.series.atr[k])).await
+    }
+
+    /// Send a market entry with its stop (and target); the volume is always the EA's fixed lots.
+    /// `Ok(false)` = the server refused it (nothing opened, may retry).
+    async fn place_order(&mut self, side: i8, sl: f64, tp: Option<f64>, q: &Quote, atr: Option<f64>) -> Result<bool> {
         let set = self.sv.settings.clone();
         if set.lots > set.max_lots {
             self.log(&format!("refused: {} lots is above the {} cap", set.lots, set.max_lots));
             return Ok(true);
         }
         let entry = if side > 0 { q.ask } else { q.bid };
-        let mut sl = self.series.initial_sl(k, side, entry, &set.params);
+        let mut sl = sl;
+        let tp = tp.map(|x| round(x, self.digits)).filter(|&x| (x - entry) * side as f64 > 0.0).unwrap_or(0.0);
+        let risk = |r: f64| match atr {
+            Some(a) if a > 0.0 => format!("risk {r:.3} = {:.2} ATR", r / a),
+            _ => format!("risk {r:.3}"),
+        };
+        let tp_text = if tp > 0.0 { format!(" TP {tp}") } else { String::new() };
         let point = 10f64.powi(-(self.digits as i32));
         // keep the stop beyond the closing quote, rounded away from the price
         sl = if side > 0 { floor(sl.min(q.bid - point), self.digits) } else { ceil(sl.max(q.ask + point), self.digits) };
         let dir = if side > 0 { "buy" } else { "sell" };
         let (sym, lots) = (self.symbol.clone(), set.lots);
         if set.dry_run {
-            self.log(&format!("DRY RUN: would {} {lots} {} at {entry} SL {sl} (risk {:.3} = {:.2} ATR); no order sent", dir.to_uppercase(), self.symbol, (entry - sl).abs(), (entry - sl).abs() / self.series.atr[k]));
+            self.log(&format!("DRY RUN: would {} {lots} {} at {entry} SL {sl}{tp_text} ({}); no order sent", dir.to_uppercase(), self.symbol, risk((entry - sl).abs())));
             return Ok(true);
         }
         self.sv.state.awaiting_fill = Some(q.time_ms);
         self.save();
-        let r = self.host.trade(self.c, set.live, move |c| async move { c.market_order(&sym, dir, lots, sl, 0.0, COMMENT, 30).await }).await;
+        let comment = self.comment.clone();
+        let r = self.host.trade(self.c, set.live, move |c| async move { c.market_order(&sym, dir, lots, sl, tp, &comment, 30).await }).await;
         match r {
             Ok(o) if o.ok => {
                 self.sv.state.ticket = Some(o.order);
                 self.save();
-                self.log(&format!("{} {lots} {} at {} SL {sl} (risk {:.3} = {:.2} ATR) — order #{}", dir.to_uppercase(), self.symbol, o.price, (o.price - sl).abs(), (o.price - sl).abs() / self.series.atr[k], o.order));
+                self.log(&format!("{} {lots} {} at {} SL {sl}{tp_text} ({}) — order #{}", dir.to_uppercase(), self.symbol, o.price, risk((o.price - sl).abs()), o.order));
             }
             Ok(o) => {
                 self.sv.state.awaiting_fill = None;
@@ -731,6 +1095,34 @@ fn ceil(x: f64, digits: u32) -> f64 {
     (x * k - 1e-6).ceil() / k
 }
 
+fn trade_text(r: Result<mt5_client::TradeOutcome>) -> String {
+    match r {
+        Ok(r) if r.ok => "done".into(),
+        Ok(r) => format!("{} {}", r.retcode_name, r.comment),
+        Err(e) => format!("{e:#}"),
+    }
+}
+
+/// The newest `history` closed bars of `tf` before `before_ms` (None: all but the newest bar the
+/// server has), and the open time of that newest bar.
+async fn script_bars(c: &Client, symbol: &str, tf: Timeframe, history: usize, before_ms: Option<i64>) -> Result<(Vec<mt5_script::Candle>, i64)> {
+    let now = crate::now();
+    let secs = tf.seconds() as i64;
+    // weekends and holidays: ask for about 1.6× the span, plus a week
+    let from = now - (history as i64 * secs * 8 / 5) - 7 * 86400;
+    let all: Vec<mt5_script::Candle> = c.candles(symbol, tf, from, now + 86400).await?.iter().map(script::candle).collect();
+    let newest = all.last().map_or(0, |b| b.t);
+    let cutoff = before_ms.unwrap_or(newest);
+    let mut bars: Vec<mt5_script::Candle> = all.into_iter().filter(|b| b.t < cutoff).collect();
+    if bars.len() > history {
+        bars.drain(..bars.len() - history);
+    }
+    if bars.len() < 2 {
+        bail!("only {} bars of history for {symbol}", bars.len());
+    }
+    Ok((bars, newest))
+}
+
 fn to_bars(c: &[mt5_client::Candle]) -> Vec<Bar> {
     c.iter().map(|c| Bar { t: c.time * 1000, o: c.open, h: c.high, l: c.low, c: c.close }).collect()
 }
@@ -754,16 +1146,58 @@ async fn load_series(c: &Client, symbol: &str, p: &Params, before_ms: Option<i64
 
 // ---------------------------------------------------------------- commands
 
+/// Commands about script files: run where they are typed (the files are local), no session.
+pub fn is_local(cmd: &EaCmd) -> bool {
+    matches!(cmd, EaCmd::Check { .. } | EaCmd::Import { .. } | EaCmd::Scripts { .. })
+}
+
+pub async fn local(cmd: &EaCmd, out: &mut Out) -> Result<i32> {
+    match cmd {
+        EaCmd::Check { file } => {
+            let (ok, v) = script::check(file)?;
+            out.emit(&v).await?;
+            Ok(if ok { 0 } else { 1 })
+        }
+        EaCmd::Import { file, replace } => {
+            out.emit(&script::import(file, *replace)?).await?;
+            Ok(0)
+        }
+        EaCmd::Scripts { remove: Some(name) } => {
+            script::remove(name)?;
+            out.emit(&json!({ "removed": name })).await?;
+            Ok(0)
+        }
+        EaCmd::Scripts { remove: None } => {
+            out.emit(&json!(script::list())).await?;
+            Ok(0)
+        }
+        _ => unreachable!(),
+    }
+}
+
 pub async fn command(cmd: &EaCmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
-    if let EaCmd::Backtest { strategy, symbol, days, cost, ohlc, trades } = cmd {
-        return backtest(ctx, strategy, symbol, *days, *cost, *ohlc, *trades, out).await;
+    if is_local(cmd) {
+        return local(cmd, out).await;
+    }
+    match cmd {
+        EaCmd::Backtest { strategy, symbol, days, cost, ohlc, trades } if strategy.eq_ignore_ascii_case("threecandle") => {
+            return backtest(ctx, strategy, symbol, *days, *cost, *ohlc, *trades, out).await;
+        }
+        EaCmd::Backtest { strategy, symbol, days, cost, ohlc, trades } => {
+            return script_backtest(ctx, strategy, symbol, *days, *cost, *ohlc, *trades, out).await;
+        }
+        _ => {}
     }
     let host = ctx.ea.clone().context("EAs run in the background session; drop --no-daemon")?;
     let c = &ctx.client;
     match cmd {
-        EaCmd::Start { strategy, symbol, lots, max_lots, daily_loss, max_spread, dry_run } => {
-            if strategy.to_lowercase() != "threecandle" {
-                bail!("unknown strategy {strategy:?}; available: threecandle");
+        EaCmd::Start { strategy, symbol, lots, max_lots, daily_loss, max_spread, dry_run, set } => {
+            let is_three = strategy.eq_ignore_ascii_case("threecandle");
+            if !is_three && !script::exists(strategy) {
+                bail!("unknown strategy {strategy:?}: threecandle, or an imported script (mt5 ea scripts; mt5 ea import <file.eas>)");
+            }
+            if is_three && !set.is_empty() {
+                bail!("--set is for script inputs; change threecandle with `mt5 ea set <id> key=value`");
             }
             let max_lots = max_lots.unwrap_or(*lots);
             if *lots <= 0.0 || *lots > max_lots {
@@ -777,21 +1211,41 @@ pub async fn command(cmd: &EaCmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
             if !acct.is_demo && !ctx.live && !dry_run {
                 bail!("this is a REAL account: the EA will send real orders. Start it with --live");
             }
-            let id = format!("threecandle-{}", sym.name.to_lowercase());
+            let mut sref = None;
+            if !is_three {
+                let s = script::load(strategy, None)?;
+                if !s.meta.symbols.is_empty() && !s.meta.symbols.iter().any(|x| sym.name.to_uppercase().starts_with(&x.to_uppercase())) {
+                    bail!("{} is made for {}; not {}", s.meta.name, s.meta.symbols.join(", "), sym.name);
+                }
+                let mut inputs = serde_json::Map::new();
+                for kv in set {
+                    let (k, v) = kv.split_once('=').with_context(|| format!("--set {kv:?}: expected key=value"))?;
+                    let val = script::parse_input(&s, k.trim(), v.trim())?.with_context(|| format!("{} has no input {k:?}; inputs: {}", s.meta.name, s.inputs.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(", ")))?;
+                    inputs.insert(k.trim().into(), val);
+                }
+                script::validate(&s, &inputs, &sym.name)?;
+                // fail now, not in the background, if the history is too short
+                script_bars(c, &sym.name, script::mt5_tf(s.meta.timeframe), s.meta.history, None).await?;
+                sref = Some(script::ScriptRef { name: strategy.to_lowercase(), sha256: s.sha256.clone(), inputs });
+            }
+            let prefix = if is_three { "threecandle".to_string() } else { strategy.to_lowercase() };
+            let id = format!("{prefix}-{}", sym.name.to_lowercase());
             if host.running(&id).is_some() {
                 bail!("{id} is already running (mt5 ea list)");
             }
             let params = Params::default();
-            // fail now, not in the background, if the history is too short
-            load_series(c, &sym.name, &params, None).await?;
+            if is_three {
+                // fail now, not in the background, if the history is too short
+                load_series(c, &sym.name, &params, None).await?;
+            }
             let sv = Saved {
-                settings: Settings { id: id.clone(), strategy: "threecandle".into(), symbol: sym.name.clone(), lots: *lots, max_lots, daily_loss: *daily_loss, max_spread: *max_spread, live: !acct.is_demo, dry_run: *dry_run, params, enabled: true, created: crate::now() },
+                settings: Settings { id: id.clone(), strategy: prefix.clone(), symbol: sym.name.clone(), lots: *lots, max_lots, daily_loss: *daily_loss, max_spread: *max_spread, live: !acct.is_demo, dry_run: *dry_run, params, script: sref, enabled: true, created: crate::now() },
                 state: std::fs::read_to_string(host.file(&id)).ok().and_then(|s| serde_json::from_str::<Saved>(&s).ok()).map(|o| RunState { last_hour: None, ..o.state }).unwrap_or_default(),
             };
             host.save(&sv);
             host.log(&id, &format!("started: {} {} lots (cap {max_lots}), daily loss {daily_loss}%, max spread {max_spread}{}", sym.name, lots, if *dry_run { ", DRY RUN (no orders)" } else if acct.is_demo { "" } else { ", REAL account" }));
             host.spawn(sv);
-            out.emit(&json!({ "started": id, "symbol": sym.name, "lots": lots, "max_lots": max_lots, "daily_loss_pct": daily_loss, "max_spread": max_spread, "real_account": !acct.is_demo, "dry_run": dry_run, "currency": acct.currency, "note": if *dry_run { "dry run: evaluates the last closed bar now, then every new H1 bar; no orders" } else { "first decision when the next H1 bar opens" } })).await?;
+            out.emit(&json!({ "started": id, "symbol": sym.name, "lots": lots, "max_lots": max_lots, "daily_loss_pct": daily_loss, "max_spread": max_spread, "real_account": !acct.is_demo, "dry_run": dry_run, "currency": acct.currency, "note": if *dry_run { "dry run: evaluates the last closed bar now, then every new bar; no orders" } else { "first decision when the next bar opens" } })).await?;
         }
         EaCmd::Resume { id } => {
             let Some(mut sv) = host.saved().into_iter().find(|s| s.settings.id == *id) else { bail!("no EA {id} (mt5 ea list)") };
@@ -843,6 +1297,73 @@ pub async fn command(cmd: &EaCmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
             }
             out.emit(&json!({ "stopped": stopped })).await?;
         }
+        EaCmd::Inputs { id } => {
+            let Some(sv) = host.saved().into_iter().find(|s| s.settings.id == *id) else { bail!("no EA {id} (mt5 ea list)") };
+            let vals = input_values(&sv.settings);
+            let own = if sv.settings.script.is_some() { &INPUTS[..HOST_INPUTS] } else { INPUTS };
+            let mut list: Vec<Value> = own.iter().map(|i| json!({ "key": i.key, "label": i.label, "type": i.kind, "min": i.min, "max": i.max, "value": vals.get(i.key) })).collect();
+            if let Some(r) = &sv.settings.script {
+                list.extend(script::input_rows(&script::load(&r.name, None)?, &r.inputs));
+            }
+            out.emit(&json!({ "id": id, "running": host.running(id).is_some(), "inputs": list })).await?;
+        }
+        EaCmd::Set { id, values } => {
+            let Some(mut sv) = host.saved().into_iter().find(|s| s.settings.id == *id) else { bail!("no EA {id} (mt5 ea list)") };
+            // a script EA: its own inputs go to the script, the rest are the host's limits
+            let mut values = values.clone();
+            let mut new_ref = sv.settings.script.clone();
+            let mut script_changes = vec![];
+            if let Some(r) = new_ref.as_mut() {
+                let s = script::load(&r.name, None)?;
+                let mut rest = vec![];
+                for kv in &values {
+                    let (k, v) = kv.split_once('=').with_context(|| format!("{kv:?}: expected key=value"))?;
+                    match script::parse_input(&s, k.trim(), v.trim())? {
+                        Some(val) => {
+                            let old = r.inputs.get(k.trim()).cloned().or_else(|| s.default_inputs().get(k.trim()).cloned());
+                            if old.as_ref() != Some(&val) {
+                                script_changes.push(format!("{} {} → {val}", k.trim(), old.map(|v| v.to_string()).unwrap_or_default()));
+                            }
+                            r.inputs.insert(k.trim().into(), val);
+                        }
+                        None if INPUTS[..HOST_INPUTS].iter().any(|i| i.key == k.trim()) => rest.push(kv.clone()),
+                        None => bail!("{id} has no setting {k:?} (mt5 ea inputs {id})"),
+                    }
+                }
+                script::validate(&s, &r.inputs, &sv.settings.symbol)?;
+                // the file may have been replaced (--replace): changing settings accepts the new one
+                r.sha256 = s.sha256;
+                values = rest;
+            }
+            let new = apply_inputs(&sv.settings, &values)?;
+            let (sym, spec) = c.symbol_spec(&new.symbol).await?;
+            if new.lots < spec.volume_min - 1e-9 || ((new.lots / spec.volume_step).round() * spec.volume_step - new.lots).abs() > 1e-9 {
+                bail!("{}: lots must be ≥ {} in steps of {}", sym.name, spec.volume_min, spec.volume_step);
+            }
+            let acct = c.account().await?;
+            // turning dry run off on a real account is starting to trade: same rule as `ea start`
+            if !acct.is_demo && !ctx.live && sv.settings.dry_run && !new.dry_run && new.enabled {
+                bail!("this is a REAL account: with dry_run off the EA sends real orders. Run it with --live");
+            }
+            let was_running = host.tasks.lock().unwrap().remove(id).map(|(h, _)| h.abort()).is_some();
+            // re-read: the task may have saved after we listed
+            if let Some(s) = std::fs::read_to_string(host.file(id)).ok().and_then(|s| serde_json::from_str::<Saved>(&s).ok()) {
+                sv = s;
+            }
+            let mut changed: Vec<String> = {
+                let (a, b) = (input_values(&sv.settings), input_values(&new));
+                INPUTS.iter().filter(|i| a.get(i.key) != b.get(i.key)).map(|i| format!("{} {} → {}", i.key, a.get(i.key).map(|v| v.to_string()).unwrap_or_default(), b.get(i.key).map(|v| v.to_string()).unwrap_or_default())).collect()
+            };
+            changed.extend(script_changes);
+            sv.settings = Settings { enabled: sv.settings.enabled, live: sv.settings.live, script: new_ref, ..new };
+            sv.state.last_hour = None;
+            host.save(&sv);
+            host.log(id, &format!("settings changed: {}", if changed.is_empty() { "nothing".into() } else { changed.join(", ") }));
+            if was_running {
+                host.spawn(sv.clone());
+            }
+            out.emit(&json!({ "id": id, "changed": changed, "restarted": was_running })).await?;
+        }
         EaCmd::List => {
             let list: Vec<Value> = host
                 .saved()
@@ -865,8 +1386,80 @@ pub async fn command(cmd: &EaCmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
             let tail = all[all.len().saturating_sub(*lines)..].join("\n");
             out.emit(&json!({ "id": id, "log": tail })).await?;
         }
-        EaCmd::Backtest { .. } => unreachable!(),
+        EaCmd::Backtest { .. } | EaCmd::Check { .. } | EaCmd::Import { .. } | EaCmd::Scripts { .. } => unreachable!(),
     }
+    Ok(0)
+}
+
+/// `mt5 ea backtest <script>`: an imported script (or an .eas file) on this broker's M1 data.
+#[allow(clippy::too_many_arguments)]
+async fn script_backtest(ctx: &Ctx, what: &str, symbol: &str, days: i64, cost: Option<f64>, ohlc: bool, with_trades: bool, out: &mut Out) -> Result<i32> {
+    use mt5_script::backtest::{run, summary, Config, Data, LossPause, Path};
+    let s = script::resolve(what)?;
+    let c = &ctx.client;
+    let (sym, spec) = c.symbol_spec(symbol).await?;
+    let tf = s.meta.timeframe;
+    let now = crate::now();
+    let from = now - days * 86400;
+    let mut m1 = vec![];
+    let mut t = from;
+    while t < now {
+        let end = (t + 20 * 86400).min(now + 60);
+        m1.extend(c.candles(&sym.name, M1, t, end).await?.iter().map(script::candle));
+        t = end;
+    }
+    m1.sort_by_key(|b| b.t);
+    m1.dedup_by_key(|b| b.t);
+    let open_bar = (now * 1000).div_euclid(tf.ms()) * tf.ms();
+    m1.retain(|b| b.t < open_bar); // only finished bars
+    let first = m1.first().context("the broker returned no M1 data for this range")?.t;
+    let secs = tf.ms() / 1000;
+    let hist: Vec<mt5_script::Candle> = c.candles(&sym.name, script::mt5_tf(tf), first / 1000 - (s.meta.history as i64 * secs * 8 / 5) - 7 * 86400, first / 1000).await?.iter().map(script::candle).collect();
+    let cost = match cost {
+        Some(x) => x,
+        None => {
+            let q = c.quote(&sym.name, Duration::from_secs(10)).await?;
+            q.ask - q.bid
+        }
+    };
+    let d = Data::new(hist, m1, tf).map_err(anyhow::Error::msg)?;
+    let point = 10f64.powi(-(sym.digits as i32));
+    let cfg = Config { path: if ohlc { Path::Ohlc } else { Path::Olhc }, cost, start_equity: 10_000.0, loss_pause: Some(LossPause { losses: 3, minutes: 60 }), symbol: mt5_script::Symbol { name: sym.name.clone(), digits: sym.digits, point } };
+    let o = run(&s, &s.default_inputs(), &d, &cfg).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let sm = summary(&d, &o.trades);
+    let currency = c.account().await.map(|a| a.currency).unwrap_or_default();
+    let lot = spec.contract_size * 0.01 * if currency == "USC" { 100.0 } else { 1.0 };
+    let px = |x: f64| round(x, sym.digits);
+    let mut v = json!({
+        "strategy": s.meta.name,
+        "version": s.meta.version,
+        "sha256": s.sha256,
+        "symbol": sym.name,
+        "timeframe": tf.name(),
+        "from": human::fmt_time(sm.from / 1000),
+        "to": human::fmt_time(sm.to / 1000),
+        "m1_bars": d.m1.len(),
+        "cost": px(cost),
+        "path": if ohlc { "O-H-L-C" } else { "O-L-H-C" },
+        "trades": sm.trades,
+        "win_rate": (sm.win_rate * 1000.0).round() / 10.0,
+        "r_total": (o.trades.iter().map(|t| t.r).sum::<f64>() * 100.0).round() / 100.0,
+        "r_per_month": (sm.r_per_month * 100.0).round() / 100.0,
+        "max_dd_r": (sm.max_dd_r * 100.0).round() / 100.0,
+        "profit_per_0_01_lot": crate::cents(o.trades.iter().map(|t| t.per).sum::<f64>() * lot),
+        "currency": currency,
+        "script_errors": o.errors,
+        "first_errors": o.first_errors,
+    });
+    if with_trades {
+        v["list"] = json!(o
+            .trades
+            .iter()
+            .map(|t| json!({ "open": human::fmt_time(t.t / 1000), "close": human::fmt_time(t.t1 / 1000), "side": if t.side > 0 { "BUY" } else { "SELL" }, "entry": px(t.entry), "sl": px(t.sl0), "exit": px(t.exit), "r": (t.r * 100.0).round() / 100.0, "profit_per_0_01_lot": crate::cents(t.per * lot), "why": t.why }))
+            .collect::<Vec<_>>());
+        v["log"] = json!(o.logs);
+    }
+    out.emit(&v).await?;
     Ok(0)
 }
 
@@ -932,4 +1525,26 @@ async fn backtest(ctx: &Ctx, strategy: &str, symbol: &str, days: i64, cost: Opti
     }
     out.emit(&v).await?;
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> Settings {
+        Settings { id: "t".into(), strategy: "threecandle".into(), symbol: "XAUUSD".into(), lots: 0.01, max_lots: 0.01, daily_loss: 5.0, max_spread: 0.5, live: false, dry_run: true, params: Params::default(), script: None, enabled: true, created: 0 }
+    }
+
+    #[test]
+    fn inputs() {
+        let s = apply_inputs(&settings(), &["sl_atr=2".into(), "max_lots=0.05".into(), "lots=0.02".into(), "use_ema=off".into(), "atr_period=20".into()]).unwrap();
+        assert_eq!((s.params.sl_atr, s.lots, s.max_lots, s.params.use_ema, s.params.atr_period), (2.0, 0.02, 0.05, false, 20));
+        // every value is checked: unknown keys, out of range, wrong type, lots above the cap
+        for bad in ["nope=1", "sl_atr=0", "sl_atr=abc", "atr_period=2.5", "use_ema=maybe", "lots=0.5", "daily_loss=NaN", "sl_atr"] {
+            assert!(apply_inputs(&settings(), &[bad.into()]).is_err(), "{bad} accepted");
+        }
+        // every input names a real setting
+        let vals = input_values(&settings());
+        assert!(INPUTS.iter().all(|i| vals.contains_key(i.key)), "an INPUTS key is not a setting");
+    }
 }

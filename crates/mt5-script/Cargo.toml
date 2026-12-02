@@ -1,0 +1,16 @@
+[package]
+name = "mt5-script"
+description = "EAS: sandboxed, shareable expert-advisor scripts (Rhai) with checks and an M1 backtester"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mt5-ea.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# no_module: no `import`; no_time: no clock; no_custom_syntax: the grammar stays the documented one
+rhai = { version = "1.24", default-features = false, features = ["std", "sync", "no_module", "no_time", "no_custom_syntax"] }
+sha2 = "0.10"

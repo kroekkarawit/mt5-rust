@@ -14,9 +14,11 @@ path = "src/main.rs"
 reqwest.workspace = true
 mt5-client.workspace = true
 mt5-ea.workspace = true
+mt5-script.workspace = true
 tokio.workspace = true
 clap.workspace = true
 anyhow.workspace = true
+sha2 = "0.10"
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
@@ -25,3 +27,6 @@ ratatui = "0.29"
 crossterm = { version = "0.28", features = ["event-stream"] }
 futures-util = "0.3"
 tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"

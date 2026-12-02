@@ -10,6 +10,7 @@
 mod accounts;
 mod alerts;
 mod daemon;
+mod draw;
 mod ea;
 mod home;
 mod human;
@@ -334,7 +335,13 @@ fn load_env_file(path: &std::path::Path, force: bool) -> bool {
     if !path.exists() {
         return false;
     }
-    for (k, v) in accounts::read_env(path) {
+    // a saved account: with its password from the Keychain
+    let saved = path.parent() == accounts::path("x").parent() && path.extension().is_some_and(|e| e == "env");
+    let env = match path.file_stem().and_then(|s| s.to_str()).filter(|_| saved) {
+        Some(name) => accounts::read_account(name),
+        None => accounts::read_env(path),
+    };
+    for (k, v) in env {
         if k.starts_with("MT5_") && (force || std::env::var_os(&k).is_none()) {
             std::env::set_var(k, v);
         }
@@ -503,7 +510,19 @@ async fn run(cli: &Cli) -> Result<i32> {
     match cmd {
         Cmd::Servers { search } => out.emit(&serde_json::to_value(discovery::list_servers(search.as_deref()).await?)?).await?,
         Cmd::Hosts => out.emit(&serde_json::to_value(discovery::load_registry())?).await?,
-        Cmd::Probe { server } => out.emit(&serde_json::to_value(discovery::resolve_server(server).await?)?).await?,
+        Cmd::Probe { server } => {
+            let ep = discovery::resolve_server(server).await?;
+            let mut v = serde_json::to_value(&ep)?;
+            // a host the built-in list does not lead to yet: offer to add it for everyone
+            let names: Vec<&String> = [&ep.trade_server_real, &ep.trade_server_demo].into_iter().filter(|s| !s.is_empty()).collect();
+            if let Some(name) = names.iter().find(|s| !discovery::is_builtin(s, &ep.host)) {
+                v["share"] = json!(discovery::share_url(name, &ep.host, &ep.broker));
+                if std::io::stderr().is_terminal() {
+                    eprintln!("Not in mt5's broker list yet. Add it for everyone (opens a prefilled GitHub issue):\n  {}", v["share"].as_str().unwrap_or(""));
+                }
+            }
+            out.emit(&v).await?;
+        }
         Cmd::Hello => {
             let server = cli.server.as_deref().context("set --server")?;
             let c = Client::connect(&discovery::resolve_server(server).await?.host).await?;
@@ -535,6 +554,8 @@ async fn run(cli: &Cli) -> Result<i32> {
         Cmd::Tui { symbol, tf, watch } => return home::run(cli, symbol.clone(), tf.clone(), watch.clone()).await,
         Cmd::Update { check, github } => return update::command(*check, *github).await,
         Cmd::Alert { action } => return alerts::command(action.clone()).await,
+        // script files: checked and stored right here (no account session needed)
+        Cmd::Ea { action } if ea::is_local(action) => return ea::local(action, &mut out).await,
         _ if cli.no_daemon => {
             let c = creds(cli)?;
             let pw = c.password.as_deref().context("no password: use `mt5 login <name>` or set MT5_PASSWORD")?;
