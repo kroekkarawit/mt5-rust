@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/mt5-proto", "crates/mt5-client", "crates/mt5-ea", "crates/mt5-cli", "crates/mt5-script"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/kroekkarawit/mt5-rust"
