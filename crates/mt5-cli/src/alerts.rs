@@ -68,11 +68,32 @@ pub struct Config {
     /// seconds offline before "disconnected" goes out (short blips are not worth a message)
     #[serde(default = "default_disconnect")]
     pub disconnect_after_s: u64,
+    /// name of this computer in message footers (default: its host name)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
+impl Config {
+    /// Which computer sent a message: the name set with `mt5 alert set device`, else the host name.
+    pub fn device(&self) -> String {
+        static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        self.device.clone().filter(|d| !d.trim().is_empty()).unwrap_or_else(|| {
+            HOST.get_or_init(|| {
+                std::process::Command::new("hostname")
+                    .output()
+                    .ok()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_end_matches(".local").to_string())
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or_else(|| "this computer".into())
+            })
+            .clone()
+        })
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { telegram: None, discord: None, mac: None, events: BTreeMap::new(), disconnect_after_s: default_disconnect() }
+        Config { telegram: None, discord: None, mac: None, events: BTreeMap::new(), disconnect_after_s: default_disconnect(), device: None }
     }
 }
 
@@ -200,6 +221,8 @@ async fn send_desktop(title: &str, body: &str, account: &str) -> Result<()> {
 
 /// Send to every channel that is on; one result per channel.
 async fn send_all(c: &Config, title: &str, body: &str, account: &str) -> Vec<(&'static str, Result<()>)> {
+    let account = format!("{account} · 🖥 {}", c.device());
+    let account = account.as_str();
     let text = format!("{title}\n{body}\n— {account}");
     let mut out = vec![];
     if let Some(t) = c.telegram.as_ref().filter(|t| t.on) {
@@ -338,7 +361,8 @@ pub enum AlertCmd {
     On { items: Vec<String> },
     /// Switch off channels and/or events, e.g. `mt5 alert off mac open`
     Off { items: Vec<String> },
-    /// `mt5 alert set disconnect 3m`: how long offline before "disconnected" goes out
+    /// `mt5 alert set disconnect 3m`: how long offline before "disconnected" goes out;
+    /// `mt5 alert set device "Pi at home"`: this computer's name in messages
     Set { key: String, value: String },
     /// Send a test message to every channel that is on
     Test { message: Option<String> },
@@ -383,6 +407,7 @@ fn print_status(c: &Config) {
         let state = if !set && *ch != "mac" { "not set up".to_string() } else if on { "on".into() } else { "off".into() };
         println!("  {} {:<9} {:<11} {}", if on { "●" } else { "○" }, ch, state, if set || *ch == "mac" { detail.unwrap_or_default() } else { format!("mt5 alert setup {ch}") });
     }
+    println!("\nDevice  {}  (in every message; change: mt5 alert set device <name>)", c.device());
     println!("\nEvents");
     for (k, what, _) in EVENTS {
         let on = c.event_on(k);
@@ -451,7 +476,9 @@ pub async fn command(action: Option<AlertCmd>) -> Result<i32> {
         AlertCmd::Set { key, value } => {
             match key.as_str() {
                 "disconnect" => c.disconnect_after_s = parse_secs(&value)?.max(10),
-                k => bail!("unknown setting {k:?} (disconnect)"),
+                // e.g. "Pi at home": which computer a message came from
+                "device" => c.device = Some(value.trim().chars().take(40).collect()).filter(|d: &String| !d.is_empty()),
+                k => bail!("unknown setting {k:?} (disconnect, device)"),
             }
             save(&c)?;
             print_status(&c);
@@ -521,6 +548,16 @@ fn close_kind(comment: &str, prev: Option<&Position>, price: f64) -> &'static st
     "close"
 }
 
+/// Who opened a position, from its order comment (EAs put their name there).
+fn by(comment: &str) -> String {
+    let c = comment.trim();
+    if c.is_empty() || c.starts_with('[') {
+        String::new()
+    } else {
+        format!(" · by {c}")
+    }
+}
+
 /// Alert for an opening deal.
 pub fn opened(label: &str, d: &Deal, p: &Position) {
     let dg = p.digits;
@@ -529,7 +566,7 @@ pub fn opened(label: &str, d: &Deal, p: &Position) {
         label,
         "open",
         format!("🟢 Opened {} {} {}", p.side, d.volume, d.symbol),
-        format!("at {} · SL {} · TP {} · #{}", px(d.price, dg), lvl(p.sl), lvl(p.tp), p.ticket),
+        format!("at {} · SL {} · TP {} · #{}{}", px(d.price, dg), lvl(p.sl), lvl(p.tp), p.ticket, by(&p.comment)),
     );
 }
 
@@ -550,7 +587,7 @@ pub fn closed(label: &str, d: &Deal, prev: Option<&Position>, ccy: &str, offline
         label,
         kind,
         format!("{head} — {} {}", d.symbol, if offline { "(while offline)" } else { "" }).trim_end().to_string(),
-        format!("{side} {} closed at {}{open} · P/L {:+.2} {ccy} · #{}", d.volume, px(d.price, dg), d.profit, d.position_id),
+        format!("{side} {} closed at {}{open} · P/L {:+.2} {ccy} · #{}{}", d.volume, px(d.price, dg), d.profit, d.position_id, by(prev.map_or("", |p| p.comment.as_str()))),
     );
 }
 

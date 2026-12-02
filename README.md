@@ -199,6 +199,7 @@ mt5 alert                   # what is on
 mt5 alert off open mac      # switch channels and/or events off (or on)
 mt5 alert on trail
 mt5 alert set disconnect 5m # how long offline before "connection lost"
+mt5 alert set device "Pi at home"   # this computer's name in every message (default: host name)
 mt5 alert test
 ```
 
