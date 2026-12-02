@@ -79,7 +79,14 @@ mod keychain {
 
     #[cfg(target_os = "macos")]
     pub fn get(key: &str) -> Option<String> {
-        security_framework::passwords::get_generic_password(SERVICE, key).ok().and_then(|b| String::from_utf8(b).ok())
+        read(key).ok()
+    }
+
+    /// The password, or why macOS would not give it.
+    #[cfg(target_os = "macos")]
+    pub fn read(key: &str) -> Result<String, String> {
+        let b = security_framework::passwords::get_generic_password(SERVICE, key).map_err(|e| format!("{} (code {})", e.message().unwrap_or_else(|| "refused".into()), e.code()))?;
+        String::from_utf8(b).map_err(|_| "not text".into())
     }
 
     #[cfg(target_os = "macos")]
@@ -95,6 +102,11 @@ mod keychain {
     #[cfg(not(target_os = "macos"))]
     pub fn get(_: &str) -> Option<String> {
         None
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn read(_: &str) -> Result<String, String> {
+        Err("no Keychain on this system".into())
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -115,8 +127,14 @@ pub fn read_account(name: &str) -> BTreeMap<String, String> {
             }
         }
         None if env.get("MT5_PASSWORD_STORE").is_some_and(|s| s == "keychain") => {
-            if let Some(pw) = keychain::get(&key) {
-                env.insert("MT5_PASSWORD".into(), pw);
+            match keychain::read(&key) {
+                Ok(pw) => {
+                    env.insert("MT5_PASSWORD".into(), pw);
+                }
+                // shown instead of a bare "no password" when a session has to log in
+                Err(e) => {
+                    std::env::set_var("MT5_KEYCHAIN_ERROR", format!("the macOS Keychain did not give this program the password of {key}: {e}. Allow it in Keychain Access (item \"{key}\", service mt5-rust → Access Control), or log in again: mt5 login {name} --server \"{server}\" --login {login}"));
+                }
             }
         }
         None => {}

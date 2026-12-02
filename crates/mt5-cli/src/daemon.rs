@@ -192,8 +192,21 @@ pub async fn running(c: &Creds) -> bool {
 }
 
 /// Stop this account's session if one is running.
+/// Stop the account's session and wait (up to 15 s) until it has let go of the account, so a
+/// command right after starts a fresh session instead of finding the old one on its way out.
 pub async fn stop(c: &Creds) -> bool {
-    ask(c, "stop").await.is_some()
+    let stopped = ask(c, "stop").await.is_some();
+    if stopped {
+        let sock = sock_path(c);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while tokio::time::Instant::now() < deadline {
+            if matches!(take_lock(&sock), Ok(Some(_))) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    stopped
 }
 
 async fn call(stream: UnixStream, req: &Req, mut out: Out) -> Result<i32> {
@@ -224,7 +237,7 @@ async fn ask(c: &Creds, op: &str) -> Option<Value> {
 }
 
 async fn start_background(c: &Creds) -> Result<()> {
-    let pw = c.password.as_deref().with_context(|| format!("no session running for {} and no MT5_PASSWORD to start one", key(&c.server, c.login)))?;
+    let pw = c.password.as_deref().with_context(|| std::env::var("MT5_KEYCHAIN_ERROR").unwrap_or_else(|_| format!("no session running for {} and no MT5_PASSWORD to start one", key(&c.server, c.login))))?;
     ensure_run_dir()?;
     // keep one old log; a daemon that runs for weeks must not grow it without bound
     if std::fs::metadata(log_path(c)).is_ok_and(|m| m.len() > 5 << 20) {
@@ -245,6 +258,7 @@ async fn start_background(c: &Creds) -> Result<()> {
         .stderr(log)
         .process_group(0); // own process group: Ctrl-C in this shell does not reach it
     let mut child = cmd.spawn().context("could not start the background session")?;
+    let mut respawns = 0;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -254,7 +268,12 @@ async fn start_background(c: &Creds) -> Result<()> {
         if let Some(status) = child.try_wait()? {
             let tail = std::fs::read_to_string(log_path(c)).unwrap_or_default();
             if !status.success() && tail.lines().rev().take(8).any(|l| l.contains("already running for")) {
-                // another command's daemon holds the account (ours stepped aside): wait for it
+                // ours stepped aside for a session holding the account: wait for it — unless that
+                // one was on its way out (stopping) and the account is free again: start ours
+                if respawns < 5 && matches!(take_lock(&sock_path(c)), Ok(Some(_))) {
+                    respawns += 1;
+                    child = cmd.spawn().context("could not start the background session")?;
+                }
                 continue;
             }
             let last: Vec<&str> = tail.lines().rev().take(3).collect();
