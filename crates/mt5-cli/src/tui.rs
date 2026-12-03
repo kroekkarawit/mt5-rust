@@ -4022,9 +4022,9 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
     // the price line sits on the candle's edge; other chart types (and Heikin Ashi, whose close is
     // not the price) put it at the price itself
     let last_edge = if app.scroll == 0 && app.style == ChartKind::Candles { vis.last().map(close_edge) } else { None };
-    let bid_edge = app.bars.last().map(|b| last_edge.unwrap_or(sub(b.c) | 1));
     let axis_x = plot.x + plot.width;
     let mut labelled = vec![];
+    let mut bid_row = None;
     for (li, (px, col, ch, tag)) in lines.iter().enumerate() {
         if *px <= 0.0 || *px < lo || *px > hi {
             continue;
@@ -4035,10 +4035,6 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
         let is_ask = *ch == '┈' && *col == DOWN && tag.is_empty();
         let edge = if is_price {
             last_edge.unwrap_or(sub(*px) | 1)
-        } else if let (true, Some(b)) = (is_ask, bid_edge) {
-            // the bid sits on the candle's edge, which can be a little off its price: keep the ask
-            // (always the higher one) on a row of its own above it, however small the spread
-            (sub(*px) | 1).min(b.saturating_sub(2))
         } else {
             sub(*px) | 1
         };
@@ -4050,7 +4046,17 @@ fn draw_chart(f: &mut Frame, area: Rect, app: &App) -> (u16, u16, Vec<usize>) {
             (0, '⠉')
         };
         let r = plot.y + r.min(plot.height.saturating_sub(1));
+        if is_price {
+            bid_row = Some(r);
+        }
+        // the ask goes at its own price, so the gap to the bid is the real spread at this zoom;
+        // a spread smaller than a row would only show as a made-up gap: one line for both then
+        // (the axis still shows the ask price)
+        let merged = is_ask && bid_row.is_some_and(|b| r >= b);
         for x in plot.x..axis_x {
+            if merged {
+                break;
+            }
             if let Some(c) = buf.cell_mut((x, r)) {
                 if c.symbol() == " " {
                     c.set_char(glyph).set_fg(*col);
