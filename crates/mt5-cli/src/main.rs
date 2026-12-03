@@ -8,12 +8,15 @@
 //! (`mt5 daemon`) stays logged in and later commands reuse it.
 
 mod accounts;
+mod agent;
 mod alerts;
 mod daemon;
 mod draw;
 mod ea;
+mod guard;
 mod home;
 mod human;
+mod mcp;
 mod ta;
 mod tui;
 mod update;
@@ -30,33 +33,34 @@ use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 
 #[derive(Parser, Clone)]
-#[command(name = "mt5", version = update::version(), about = "MetaTrader 5 without the terminal. Tables for people, JSON for scripts and AI agents.")]
+#[command(name = "mt5", version = update::version(), about = "MetaTrader 5 without the terminal. Tables for people, JSON for scripts and AI agents.", after_help = "Also: --pretty, --no-daemon (log in for one command), --env-file, --server/--login/--password (MT5_* env).\nAI agents: `mt5 reference` is every command on one page.")]
 pub struct Cli {
     /// Saved account to use (see `mt5 accounts`); default: the one set with `mt5 use`
-    #[arg(short = 'a', long, env = "MT5_ACCOUNT", global = true)]
+    #[arg(short = 'a', long, env = "MT5_ACCOUNT", hide_env_values = true, global = true)]
     account: Option<String>,
     /// Trade server name (e.g. Exness-MT5Trial8) or web-terminal host
-    #[arg(long, env = "MT5_SERVER", global = true)]
+    #[arg(long, env = "MT5_SERVER", hide_env_values = true, global = true, hide = true)]
     server: Option<String>,
-    #[arg(long, env = "MT5_LOGIN", global = true)]
+    /// Account number (login)
+    #[arg(long, env = "MT5_LOGIN", hide_env_values = true, global = true, hide = true)]
     login: Option<u64>,
     /// Prefer `mt5 login` or MT5_PASSWORD over this flag (shell history)
-    #[arg(long, env = "MT5_PASSWORD", hide_env_values = true, global = true)]
+    #[arg(long, env = "MT5_PASSWORD", hide_env_values = true, global = true, hide = true)]
     password: Option<String>,
     /// Env file with MT5_* keys instead of a saved account
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide = true)]
     env_file: Option<String>,
     /// Allow orders on a REAL (non-demo) account
     #[arg(long, env = "MT5_ALLOW_LIVE", global = true)]
     live: bool,
     /// Log in for this one command instead of using the background session
-    #[arg(long, env = "MT5_NO_DAEMON", global = true)]
+    #[arg(long, env = "MT5_NO_DAEMON", global = true, hide = true)]
     no_daemon: bool,
     /// JSON output even in a terminal
     #[arg(long, global = true)]
     json: bool,
     /// Pretty-printed JSON
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide = true)]
     pretty: bool,
     /// No command: open the trading screen (or the add-account wizard the first time)
     #[command(subcommand)]
@@ -99,7 +103,8 @@ pub enum Cmd {
         #[arg(long)]
         filter: Option<String>,
     },
-    /// One symbol with its trading spec (contract size, volume limits)
+    /// One symbol: contract size, volume limits, tick size, what a tick / point is worth in the
+    /// account currency, profit currency
     Symbol { name: String },
     /// Current bid/ask (waits for the next tick)
     Quote {
@@ -119,6 +124,72 @@ pub enum Cmd {
         from: Option<String>,
         #[arg(long)]
         to: Option<String>,
+        /// json (an object per bar) or compact ({cols, rows}: about a third of the size)
+        #[arg(long, default_value = "json")]
+        format: String,
+        /// Times as `YYYY-MM-DD HH:MM` (server clock) instead of unix seconds (compact format)
+        #[arg(long)]
+        iso: bool,
+    },
+    /// Indicators in one line per timeframe: close, EMA 9/21/50/200, RSI 14, ATR 14, 20-bar
+    /// high/low, trend
+    Analyze {
+        symbol: String,
+        #[arg(long, default_value = "M5,M15,H1", value_delimiter = ',')]
+        tf: Vec<String>,
+    },
+    /// Everything for one decision in one call: account, positions (with R and distances),
+    /// orders, quote, last bars, indicators, sessions, high-impact news in the next 4 h
+    Snapshot {
+        symbol: String,
+        #[arg(long, default_value = "M5,H1", value_delimiter = ',')]
+        tf: Vec<String>,
+        /// Bars of the first timeframe to include
+        #[arg(long, default_value_t = 4)]
+        bars: usize,
+    },
+    /// Wait until something happens, then print one line: --until candle:M5 | price>X | price<X |
+    /// position-opened | position-closed[:ticket] | order-gone[:ticket] | equity<X | equity>X
+    /// (several: the first one wins)
+    Wait {
+        symbol: Option<String>,
+        #[arg(long, required = true)]
+        until: Vec<String>,
+        /// Seconds; answers {"event":"timeout"} after it
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
+    /// UTC, the server's clock and its offset, which market sessions are open
+    Time { symbol: Option<String> },
+    /// Economic calendar (ForexFactory, this week): --impact high|medium|low, --hours ahead,
+    /// --currency USD,EUR
+    Calendar {
+        #[arg(long, default_value = "high")]
+        impact: String,
+        #[arg(long, default_value_t = 24.0)]
+        hours: f64,
+        /// Also events up to this many hours ago
+        #[arg(long, default_value_t = 1.0)]
+        past: f64,
+        #[arg(long, value_delimiter = ',')]
+        currency: Vec<String>,
+    },
+    /// Lots for a risk (--risk 1% or --risk 50 with --sl), or the risk of some --lots
+    Calc {
+        symbol: String,
+        #[arg(long, default_value = "buy")]
+        side: String,
+        /// Pending entry price (default: the market price)
+        #[arg(long)]
+        entry: Option<f64>,
+        #[arg(long, default_value_t = 0.0)]
+        sl: f64,
+        #[arg(long, default_value_t = 0.0)]
+        tp: f64,
+        #[arg(long, conflicts_with = "lots")]
+        risk: Option<String>,
+        #[arg(long)]
+        lots: Option<f64>,
     },
     /// Stream ticks
     Ticks {
@@ -160,10 +231,21 @@ pub enum Cmd {
         #[arg(long)]
         tp: Option<f64>,
     },
-    /// Close one position, or many: --all, --symbol, --side buy|sell, --profit, --loss (combinable)
+    /// Move a pending order (price and/or SL/TP) in one request: it never leaves the book
+    ModifyOrder {
+        ticket: i64,
+        #[arg(long)]
+        price: Option<f64>,
+        #[arg(long)]
+        sl: Option<f64>,
+        #[arg(long)]
+        tp: Option<f64>,
+    },
+    /// Close a position (all of it, or part with --lots 0.04), or many: --all, --symbol,
+    /// --side buy|sell, --profit, --loss (combinable; from a script these need -a <account>)
     Close {
         ticket: Option<i64>,
-        /// Partial close of a single ticket
+        /// Close only this volume of the ticket (partial close)
         #[arg(long)]
         lots: Option<f64>,
         #[arg(long)]
@@ -181,13 +263,29 @@ pub enum Cmd {
     },
     /// Pending orders
     Orders,
-    /// Delete a pending order, or many: --all, --symbol
+    /// Delete a pending order, or many: --all, --symbol (from a script these need -a <account>)
     Cancel {
         ticket: Option<i64>,
         #[arg(long)]
         all: bool,
         #[arg(long)]
         symbol: Option<String>,
+    },
+    /// Keep a note with a ticket (why the trade was taken); empty text removes it
+    Note { ticket: i64, text: String },
+    /// Win rate, expectancy, profit factor, average R, max drawdown, by comment (setup)
+    Stats {
+        #[arg(long, default_value_t = 30)]
+        days: i64,
+        /// YYYY-MM-DD[ HH:MM] or unix seconds, server time
+        #[arg(long)]
+        from: Option<String>,
+    },
+    /// Safety rules the background session enforces after you are gone: oco, breakeven, trail,
+    /// equity-floor (need --live on a real account)
+    Guard {
+        #[command(subcommand)]
+        action: guard::GuardCmd,
     },
     /// Closed deals, with totals
     History {
@@ -199,6 +297,9 @@ pub enum Cmd {
         from: Option<String>,
         #[arg(long)]
         to: Option<String>,
+        /// One row per trade (entry → exit, P/L, R, note) instead of raw deals
+        #[arg(long)]
+        trades: bool,
     },
     /// Pending order by kind name: buy_limit | sell_limit | buy_stop | sell_stop
     #[command(hide = true)]
@@ -245,6 +346,11 @@ pub enum Cmd {
     },
     /// Connect and complete the encrypted handshake (no login)
     Hello,
+    /// Every command and option in one short page (for AI agents)
+    Reference,
+    /// Run as an MCP server on stdin/stdout (tools for AI agents), bound to this account;
+    /// --live lets its order tools trade on a real account
+    Mcp,
     /// Expert advisors running in the background session: start, list, logs, stop, backtest
     Ea {
         #[command(subcommand)]
@@ -291,6 +397,9 @@ pub enum DaemonCmd {
     Status,
     /// Log out and stop this account's session
     Stop,
+    /// Start this account's session again on the installed program (after an update), keeping
+    /// its login
+    Restart,
     /// Every running session
     List,
 }
@@ -298,7 +407,8 @@ pub enum DaemonCmd {
 #[derive(clap::Args, Clone)]
 pub struct OrderArgs {
     symbol: String,
-    lots: f64,
+    /// Volume; or leave it out and give --risk
+    lots: Option<f64>,
     /// Stop loss price
     #[arg(long, default_value_t = 0.0)]
     sl: f64,
@@ -316,19 +426,41 @@ pub struct OrderArgs {
     /// Max slippage in points
     #[arg(long, default_value_t = 20)]
     deviation: u32,
+    #[command(flatten)]
+    extra: OrderExtra,
+}
+
+/// Options every new order takes.
+#[derive(clap::Args, Clone)]
+pub struct OrderExtra {
+    /// Size by risk instead of lots: `1%` of equity or an amount in the account currency (needs a stop loss)
+    #[arg(long)]
+    risk: Option<String>,
+    /// Only check: volume, stops, price side, margin, risk; nothing is sent
+    #[arg(long)]
+    check: bool,
+    /// Your id for this order: sending it again returns the first result instead of a second order
+    #[arg(long)]
+    client_id: Option<String>,
+    /// Why: kept on this computer with the ticket; shown in positions, history, stats and alerts
+    #[arg(long)]
+    note: Option<String>,
 }
 
 #[derive(clap::Args, Clone)]
 pub struct PendingArgs {
     symbol: String,
-    lots: f64,
-    price: f64,
+    /// `LOTS PRICE`, or only `PRICE` with --risk
+    #[arg(num_args = 1..=2, required = true, allow_negative_numbers = false)]
+    values: Vec<f64>,
     #[arg(long, default_value_t = 0.0)]
     sl: f64,
     #[arg(long, default_value_t = 0.0)]
     tp: f64,
     #[arg(long, default_value = "")]
     comment: String,
+    #[command(flatten)]
+    extra: OrderExtra,
 }
 
 fn load_env_file(path: &std::path::Path, force: bool) -> bool {
@@ -430,6 +562,8 @@ pub struct Ctx {
     pub trade_lock: Arc<tokio::sync::Mutex<()>>,
     /// EA host of the background session (None with --no-daemon)
     pub ea: Option<Arc<ea::Host>>,
+    /// guard rules of the background session (None with --no-daemon)
+    pub guards: Option<Arc<guard::Guards>>,
 }
 
 #[derive(Clone)]
@@ -442,6 +576,11 @@ pub struct Creds {
 fn creds(cli: &Cli) -> Result<Creds> {
     let hint = "no account selected: `mt5 login <name> --server <server> --login <number>`, then `mt5 use <name>` or `-a <name>`";
     Ok(Creds { server: cli.server.clone().context(hint)?, login: cli.login.context(hint)?, password: cli.password.clone().filter(|p| !p.is_empty()) })
+}
+
+/// The password for a login that is about to happen: given, or read from the Keychain now.
+pub fn password_now(c: &Creds) -> Option<String> {
+    c.password.clone().or_else(|| accounts::keychain_password(&c.server, c.login))
 }
 
 pub async fn login_session(server: &str, login: u64, password: &str) -> Result<Arc<Client>> {
@@ -564,13 +703,28 @@ async fn run(cli: &Cli) -> Result<i32> {
         Cmd::Tui { symbol, tf, watch } => return home::run(cli, symbol.clone(), tf.clone(), watch.clone()).await,
         Cmd::Update { check, github } => return update::command(*check, *github).await,
         Cmd::Alert { action } => return alerts::command(action.clone()).await,
+        Cmd::Reference => {
+            print!("{}", REFERENCE);
+            return Ok(0);
+        }
+        Cmd::Calendar { impact, hours, past, currency } => {
+            let v = agent::calendar(&agent::CalendarQuery { impact: impact.clone(), hours: *hours, past_hours: *past, currencies: currency.clone() }).await?;
+            out.emit(&v).await?;
+        }
+        Cmd::Mcp => return mcp::serve(cli).await,
+        // closing or cancelling many at once from a script must name the account: the default one
+        // can be changed by anyone at any time
+        Cmd::Close { ticket: None, .. } | Cmd::Cancel { ticket: None, .. } if !std::io::stdout().is_terminal() && cli.account.is_none() && cli.env_file.is_none() => {
+            bail!("closing or cancelling several at once from a script needs the account named: -a <name> (or MT5_ACCOUNT)");
+        }
         // script files: checked and stored right here (no account session needed)
         Cmd::Ea { action } if ea::is_local(action) => return ea::local(action, &mut out).await,
         _ if cli.no_daemon => {
             let c = creds(cli)?;
-            let pw = c.password.as_deref().context("no password: use `mt5 login <name>` or set MT5_PASSWORD")?;
+            let pw = password_now(&c).with_context(|| std::env::var("MT5_KEYCHAIN_ERROR").unwrap_or_else(|_| "no password: use `mt5 login <name>` or set MT5_PASSWORD".into()))?;
+            let pw = pw.as_str();
             let client = login_session(&c.server, c.login, pw).await?;
-            let ctx = Ctx { client: client.clone(), live: cli.live, trade_lock: Default::default(), ea: None };
+            let ctx = Ctx { client: client.clone(), live: cli.live, trade_lock: Default::default(), ea: None, guards: None };
             let code = exec(cmd, &ctx, &mut out).await;
             client.logout().await;
             return code;
@@ -697,25 +851,50 @@ pub async fn exec(cmd: &Cmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
     let c = &ctx.client;
     match cmd {
         Cmd::Ea { action } => return ea::command(action, ctx, out).await,
-        Cmd::Account => out.emit(&serde_json::to_value(c.account().await?)?).await?,
+        Cmd::Account => {
+            let a = c.account().await?;
+            let mut v = serde_json::to_value(&a)?;
+            v["name"] = json!(alerts::account_label(&a.server, a.login));
+            out.emit(&v).await?;
+        }
         Cmd::Summary => {
             // the TUI asks every second: balance from the cache unless a deal happened (30 s max)
             let a = c.account_recent(Duration::from_secs(30)).await?;
             let (pos, orders) = c.positions_and_orders().await?;
             let floating: f64 = pos.iter().map(|x| x.profit).sum();
-            out.emit(&json!({ "account": a, "equity": cents(a.balance + a.credit + floating), "floating_profit": cents(floating), "positions": pos, "orders": orders })).await?;
+            let mut acct = serde_json::to_value(&a)?;
+            acct["name"] = json!(alerts::account_label(&a.server, a.login));
+            out.emit(&json!({ "account": acct, "equity": cents(a.balance + a.credit + floating), "floating_profit": cents(floating), "positions": pos, "orders": orders })).await?;
         }
         Cmd::Symbols { filter } => {
             let f = filter.as_ref().map(|s| s.to_lowercase());
             let list: Vec<_> = c.symbols().await?.into_iter().filter(|s| f.as_ref().map_or(true, |f| s.name.to_lowercase().contains(f) || s.path.to_lowercase().contains(f))).collect();
             out.emit(&serde_json::to_value(list)?).await?;
         }
-        Cmd::Symbol { name } => {
-            let (s, spec) = c.symbol_spec(name).await?;
-            out.emit(&json!({ "symbol": s, "spec": spec })).await?;
+        Cmd::Symbol { name } => out.emit(&agent::symbol_info(c, name).await?).await?,
+        Cmd::Analyze { symbol, tf } => out.emit(&agent::analyze(c, symbol, tf).await?).await?,
+        Cmd::Snapshot { symbol, tf, bars } => out.emit(&agent::snapshot(c, symbol, tf, *bars).await?).await?,
+        Cmd::Wait { symbol, until, timeout } => out.emit(&agent::wait(c, symbol.as_deref(), until, *timeout).await?).await?,
+        Cmd::Time { symbol } => out.emit(&agent::time_json(c, symbol.as_deref()).await?).await?,
+        Cmd::Calc { symbol, side, entry, sl, tp, risk, lots } => out.emit(&agent::calc(c, symbol, &side.to_ascii_lowercase(), *entry, *sl, *tp, risk.clone(), *lots).await?).await?,
+        Cmd::Note { ticket, text } => {
+            agent::note_set(&agent::acct_key(c), *ticket, text)?;
+            out.emit(&json!({ "ok": true, "ticket": ticket, "note": text })).await?;
         }
+        Cmd::Stats { days, from } => {
+            let from = match from {
+                Some(f) => human::parse_time(f).with_context(|| format!("bad --from {f:?}"))?,
+                None => now() - days * 86400,
+            };
+            let (deals, orders) = c.history(from, now() + 86400).await?;
+            let tr = agent::trades(&deals, &orders, &agent::notes(&agent::acct_key(c)));
+            let mut v = agent::stats(&tr);
+            v["from"] = json!(human::fmt_time(from));
+            out.emit(&v).await?;
+        }
+        Cmd::Guard { action } => return guard::command(action, ctx, out).await,
         Cmd::Quote { symbol, timeout } => out.emit(&serde_json::to_value(c.quote(symbol, Duration::from_secs(*timeout)).await?)?).await?,
-        Cmd::Bars { symbol, tf, count, from, to } => {
+        Cmd::Bars { symbol, tf, count, from, to, format, iso } => {
             let tf: Timeframe = tf.parse()?;
             let bars = match from {
                 Some(f) => {
@@ -728,7 +907,16 @@ pub async fn exec(cmd: &Cmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
                 }
                 None => c.last_candles(symbol, tf, *count).await?,
             };
-            out.emit(&serde_json::to_value(bars)?).await?;
+            match format.as_str() {
+                "json" => out.emit(&serde_json::to_value(bars)?).await?,
+                "compact" => {
+                    let s = c.symbol(symbol).await?;
+                    let mut v = agent::bars_compact(&bars, Some(s.digits), *iso);
+                    v["symbol"] = json!(s.name);
+                    out.emit(&v).await?;
+                }
+                f => bail!("--format json | compact, got {f}"),
+            }
         }
         Cmd::Ticks { symbols, seconds } => {
             let mut ev = c.events();
@@ -744,13 +932,16 @@ pub async fn exec(cmd: &Cmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
             }
             return stream(&c, &mut ev, *seconds, None, out).await;
         }
-        Cmd::Positions => out.emit(&serde_json::to_value(c.positions_and_orders().await?.0)?).await?,
+        Cmd::Positions => {
+            let pos = c.positions_and_orders().await?.0;
+            out.emit(&Value::Array(agent::positions_rich(c, pos).await)).await?;
+        }
         Cmd::Position { ticket } => {
             let p = c.positions_and_orders().await?.0.into_iter().find(|p| p.ticket == *ticket).with_context(|| format!("no open position {ticket}"))?;
-            out.emit(&serde_json::to_value(p)?).await?;
+            out.emit(&agent::positions_rich(c, vec![p]).await.remove(0)).await?;
         }
         Cmd::Orders => out.emit(&serde_json::to_value(c.positions_and_orders().await?.1)?).await?,
-        Cmd::History { days, from, to } => {
+        Cmd::History { days, from, to, trades } => {
             let from = match from {
                 Some(f) => human::parse_time(f).with_context(|| format!("bad --from {f:?}"))?,
                 None => now() - days * 86400,
@@ -760,6 +951,12 @@ pub async fn exec(cmd: &Cmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
                 None => now() + 86400,
             };
             let (deals, orders) = c.history(from, to).await?;
+            if *trades {
+                let tr = agent::trades(&deals, &orders, &agent::notes(&agent::acct_key(c)));
+                let net: f64 = tr.iter().map(|t| t["profit"].as_f64().unwrap_or(0.0)).sum();
+                out.emit(&json!({ "from": human::fmt_time(from), "to": human::fmt_time(to), "net": cents(net), "trades": tr })).await?;
+                return Ok(0);
+            }
             let trades: Vec<_> = deals.iter().filter(|d| !d.symbol.is_empty()).collect();
             let closes: Vec<_> = trades.iter().filter(|d| matches!(d.entry, 1 | 3)).collect();
             let summary = json!({
@@ -773,22 +970,25 @@ pub async fn exec(cmd: &Cmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
         }
         Cmd::Buy(a) | Cmd::Sell(a) => {
             let side = if matches!(cmd, Cmd::Buy(_)) { "buy" } else { "sell" };
-            let (mut sl, mut tp) = (a.sl, a.tp);
-            if a.sl_points.is_some() || a.tp_points.is_some() {
-                let s = c.symbol(&a.symbol).await?;
-                let q = c.quote(&s.name, Duration::from_secs(10)).await?;
-                let pt = 10f64.powi(-(s.digits as i32));
-                let round = |x: f64| (x / pt).round() * pt;
-                let (entry, dir) = if side == "buy" { (q.ask, 1.0) } else { (q.bid, -1.0) };
-                if let Some(p) = a.sl_points {
-                    sl = round(entry - dir * p * pt);
-                }
-                if let Some(p) = a.tp_points {
-                    tp = round(entry + dir * p * pt);
-                }
-            }
-            let (sym, comment, lots, dev) = (a.symbol.clone(), a.comment.clone(), a.lots, a.deviation);
-            return trade(ctx, out, move |c| async move { c.market_order(&sym, side, lots, sl, tp, &comment, dev).await }).await;
+            let o = agent::OrderSpec {
+                symbol: a.symbol.clone(),
+                kind: side.into(),
+                lots: a.lots,
+                risk: a.extra.risk.clone(),
+                price: None,
+                sl: a.sl,
+                tp: a.tp,
+                sl_points: a.sl_points,
+                tp_points: a.tp_points,
+                comment: a.comment.clone(),
+                deviation: a.deviation,
+                check: a.extra.check,
+                client_id: a.extra.client_id.clone(),
+                note: a.extra.note.clone(),
+            };
+            let (v, code) = agent::place(ctx, o).await?;
+            out.emit(&v).await?;
+            return Ok(code);
         }
         Cmd::BuyLimit(p) | Cmd::SellLimit(p) | Cmd::BuyStop(p) | Cmd::SellStop(p) | Cmd::Pending { args: p, .. } => {
             let kind = match cmd {
@@ -796,15 +996,65 @@ pub async fn exec(cmd: &Cmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
                 Cmd::SellLimit(_) => "sell_limit".to_string(),
                 Cmd::BuyStop(_) => "buy_stop".to_string(),
                 Cmd::SellStop(_) => "sell_stop".to_string(),
-                Cmd::Pending { kind, .. } => kind.clone(),
+                Cmd::Pending { kind, .. } => kind.to_ascii_lowercase(),
                 _ => unreachable!(),
             };
-            let p = p.clone();
-            return trade(ctx, out, move |c| async move { c.pending_order(&p.symbol, &kind, p.lots, p.price, p.sl, p.tp, &p.comment).await }).await;
+            if !["buy_limit", "sell_limit", "buy_stop", "sell_stop"].contains(&kind.as_str()) {
+                bail!("unknown pending order kind {kind}");
+            }
+            let (lots, price) = match p.values.as_slice() {
+                [l, pr] => (Some(*l), *pr),
+                [pr] if p.extra.risk.is_some() => (None, *pr),
+                [_] => bail!("give LOTS PRICE, or PRICE with --risk"),
+                _ => unreachable!(),
+            };
+            let o = agent::OrderSpec {
+                symbol: p.symbol.clone(),
+                kind,
+                lots,
+                risk: p.extra.risk.clone(),
+                price: Some(price),
+                sl: p.sl,
+                tp: p.tp,
+                sl_points: None,
+                tp_points: None,
+                comment: p.comment.clone(),
+                deviation: 0,
+                check: p.extra.check,
+                client_id: p.extra.client_id.clone(),
+                note: p.extra.note.clone(),
+            };
+            let (v, code) = agent::place(ctx, o).await?;
+            out.emit(&v).await?;
+            return Ok(code);
+        }
+        Cmd::ModifyOrder { ticket, price, sl, tp } => {
+            if price.is_none() && sl.is_none() && tp.is_none() {
+                bail!("change what? --price, --sl, --tp");
+            }
+            let (t, pr, sl, tp) = (*ticket, *price, *sl, *tp);
+            let outcome = locked(ctx, move |c| async move { Ok(c.modify_order(t, pr, sl, tp).await?) }).await?;
+            let mut v = serde_json::to_value(&outcome)?;
+            if outcome.ok {
+                let st = agent::state_after(c, t, sl, tp, pr).await;
+                v["order_state"] = st["order"].clone();
+            }
+            out.emit(&v).await?;
+            return Ok(if outcome.ok { 0 } else { 2 });
         }
         Cmd::Modify { ticket, sl, tp } => {
+            if sl.is_none() && tp.is_none() {
+                bail!("change what? --sl and/or --tp (0 removes a level)");
+            }
             let (t, sl, tp) = (*ticket, *sl, *tp);
-            return trade(ctx, out, move |c| async move { c.modify_position(t, sl, tp).await }).await;
+            let outcome = locked(ctx, move |c| async move { Ok(c.modify_position(t, sl, tp).await?) }).await?;
+            let mut v = serde_json::to_value(&outcome)?;
+            if outcome.ok {
+                let st = agent::state_after(c, t, sl, tp, None).await;
+                v["position"] = st["position"].clone();
+            }
+            out.emit(&v).await?;
+            return Ok(if outcome.ok { 0 } else { 2 });
         }
         Cmd::Close { ticket: Some(t), lots, all, symbol, side, profit, loss } => {
             if *all || symbol.is_some() || side.is_some() || *profit || *loss {
@@ -908,14 +1158,18 @@ pub async fn exec(cmd: &Cmd, ctx: &Ctx, out: &mut Out) -> Result<i32> {
             out.emit(&Value::Array(list)).await?;
             return Ok(if failed { 2 } else { 0 });
         }
-        Cmd::Login { .. } | Cmd::Accounts { .. } | Cmd::Use { .. } | Cmd::Logout { .. } | Cmd::Servers { .. } | Cmd::Probe { .. } | Cmd::Hosts | Cmd::Update { .. } | Cmd::Alert { .. } | Cmd::Hello | Cmd::Daemon { .. } | Cmd::Tui { .. } => bail!("not an account command"),
+        Cmd::Login { .. } | Cmd::Accounts { .. } | Cmd::Use { .. } | Cmd::Logout { .. } | Cmd::Servers { .. } | Cmd::Probe { .. } | Cmd::Hosts | Cmd::Update { .. } | Cmd::Alert { .. } | Cmd::Hello | Cmd::Daemon { .. } | Cmd::Tui { .. } | Cmd::Reference | Cmd::Mcp => bail!("not an account command"),
+        Cmd::Calendar { impact, hours, past, currency } => {
+            let v = agent::calendar(&agent::CalendarQuery { impact: impact.clone(), hours: *hours, past_hours: *past, currencies: currency.clone() }).await?;
+            out.emit(&v).await?;
+        }
     }
     Ok(0)
 }
 
 /// Orders change state on the server: the daemon never abandons them half-way.
 pub fn is_trade(cmd: &Cmd) -> bool {
-    matches!(cmd, Cmd::Buy(_) | Cmd::Sell(_) | Cmd::BuyLimit(_) | Cmd::SellLimit(_) | Cmd::BuyStop(_) | Cmd::SellStop(_) | Cmd::Pending { .. } | Cmd::Close { .. } | Cmd::Modify { .. } | Cmd::Cancel { .. } | Cmd::Ea { .. })
+    matches!(cmd, Cmd::Buy(_) | Cmd::Sell(_) | Cmd::BuyLimit(_) | Cmd::SellLimit(_) | Cmd::BuyStop(_) | Cmd::SellStop(_) | Cmd::Pending { .. } | Cmd::Close { .. } | Cmd::Modify { .. } | Cmd::ModifyOrder { .. } | Cmd::Cancel { .. } | Cmd::Ea { .. } | Cmd::Guard { .. } | Cmd::Note { .. })
 }
 
 /// Resets the live-trading permission even if the request is cancelled half-way.
@@ -979,3 +1233,6 @@ async fn stream(c: &Client, ev: &mut mt5_client::client::Events, seconds: u64, t
         }
     }
 }
+
+/// `mt5 reference`: the whole CLI on one page, for an AI agent's context.
+const REFERENCE: &str = include_str!("reference.txt");

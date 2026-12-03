@@ -73,9 +73,79 @@ mt5 history --from 2026-11-01 --to 2026-11-30              # deals + trades/won/
 
 In a terminal the output is tables; piped, or with `--json`, it is JSON (one document per command,
 NDJSON for streams), so scripts and AI agents need no flag. Errors: `{"error": ...}`, exit 1; a
-rejected order: exit 2. Passwords live in `~/.config/mt5-rust/accounts/<name>.env` (0600).
+rejected order: exit 2. Passwords live in the macOS Keychain (on Linux in
+`~/.config/mt5-rust/accounts/<name>.env`, 0600).
 
 Logs go to stderr (`MT5_LOG=mt5_client=debug`), data to stdout.
+
+## For scripts and AI agents
+
+`mt5 reference` prints every command on one page: give it to an agent instead of `--help`.
+In scripts, always name the account (`-a <name>` or `MT5_ACCOUNT`): the default one can be
+changed by anyone with `mt5 use`. Closing or cancelling several at once from a script refuses to
+run without it. `account`, `summary` and `snapshot` carry the `login`, so a reply can be checked
+against the account you meant.
+
+```sh
+mt5 -a demo snapshot XAUUSD                # account, positions (R, distance to SL/TP), orders, quote,
+                                           # last bars, indicators, sessions, high-impact news, at once
+mt5 -a demo analyze XAUUSD --tf M5,M15,H1  # per timeframe: close ema9/21/50/200 rsi14 atr14 hi20 lo20 trend
+mt5 -a demo bars XAUUSD --tf M5 --format compact --iso   # {cols, rows}: no key repeated per bar
+mt5 -a demo symbol XAUUSD                  # tick_size, tick_value, point_value in the account currency
+mt5 -a demo time                           # UTC, server clock and offset, open sessions
+mt5 calendar --impact high --hours 8 --currency USD     # economic calendar (ForexFactory feed)
+
+mt5 -a demo calc XAUUSD --side buy --sl 3648 --risk 1%  # lots for a risk; sends nothing
+mt5 -a demo buy XAUUSD --risk 1% --sl 3648 --tp 3700 --note "pullback to EMA50, H1 up" --client-id a7f3
+mt5 -a demo buy-limit XAUUSD 3712 --risk 50 --sl 3702 --tp 3732 --check   # validate only
+mt5 -a demo modify-order <ticket> --price 3715       # move a pending order in one request
+mt5 -a demo close <ticket> --lots 0.04               # partial close
+
+mt5 -a demo wait XAUUSD --until candle:M5 --until "price>3722" --until position-closed --timeout 300
+mt5 -a demo history --trades                 # entry → exit, P/L, R, reason, note
+mt5 -a demo stats --days 30                  # win rate, expectancy, profit factor, avg R, drawdown, by comment
+```
+
+- `--risk` takes a percent of equity or an amount in the account currency, and needs a stop
+  loss; the lot size is rounded down to the volume step.
+- `--check` answers `ok` and `problems` (volume limits, stop on the wrong side, pending price on
+  the wrong side, margin, a stop that loses more than half the equity) and sends nothing.
+- `--client-id`: sending the same id again returns the first result. If the first answer was
+  lost, the retry looks for the order by a tag in its comment instead of sending a second one.
+- Orders, `modify` and `modify-order` answer with the position or order as it now is.
+- `--note` is kept on this computer with the ticket; it shows in `positions`, `history
+  --trades`, `stats` and the "opened" alert.
+- `wait` blocks until the first condition, then prints one line. Conditions: `candle:M5`,
+  `price>X`, `price<X`, `position-opened`, `position-closed[:ticket]`, `order-gone[:ticket]`,
+  `equity<X`, `equity>X`. After `--timeout` it answers `{"event":"timeout"}`.
+
+### Guards
+
+Rules the background session enforces on its own, so they keep working after the agent (or
+your script) has stopped. They only cancel, move a stop or close; they never open trades. On a
+real account they need `--live` when you set them.
+
+```sh
+mt5 -a demo guard oco <order1> <order2>               # one fills or goes → cancel the other
+mt5 -a demo guard breakeven <ticket> --at-r 1 --offset 0.5
+mt5 -a demo guard trail <ticket> --distance 5 --start-r 1
+mt5 -a demo guard equity-floor 508                    # equity ≤ 508: cancel all orders, close all
+mt5 -a demo guard list | mt5 -a demo guard remove g3
+```
+
+They are saved in `~/.config/mt5-rust/guards/` and go on after a restart. Alerts report what
+they did (event `guard`).
+
+### MCP server
+
+```sh
+mt5 -a demo mcp            # Model Context Protocol on stdin/stdout; add --live for a real account
+```
+
+It offers typed tools: snapshot, account, quote, symbol_info, bars, analyze, calc_lots,
+place_order, modify_position, modify_order, close_position, cancel_order, guard_add, guard_list,
+guard_remove, wait, history_trades, stats, calendar, server_time and note. The server is bound to
+the account it was started with. Close-all is not a tool; use an equity-floor guard for that.
 
 ## Trading screen
 
@@ -269,6 +339,7 @@ mt5 positions             # reuses it
 mt5 daemon status         # connected?, reconnects, account
 mt5 daemon list           # every running session (one per account)
 mt5 daemon stop           # log out
+mt5 daemon restart        # start again on the installed program, keeping the login (no password)
 mt5 --no-daemon account   # one-off login, no session
 ```
 
@@ -326,6 +397,8 @@ XM (build 5660; `XMGlobal-MT5 N` → `mt5-N.xm-bz.com`, found via the server pic
 | price alerts on drawn lines | verified live (crossings fire once, then disarm) |
 | EAS scripts: check, import, backtest, dry run | verified live (script ThreeCandle = built-in, trade for trade) |
 | EAS scripts sending real orders | not yet run on a real account |
+| agent commands: snapshot, analyze, calc, --check, wait, stats, calendar, MCP | verified live (XM real account, read-only) |
+| --risk, --client-id, modify-order, guards acting | built and unit-tested; not yet run with real orders |
 
 ## Credits
 
@@ -335,3 +408,5 @@ cross-checked against these MIT-licensed projects (no code taken from them): [cl
 [neverlock/rustmt5](https://github.com/neverlock/rustmt5).
 Libraries it is built on (Rhai for EAS scripts, ratatui, tokio, rustls and others) are listed in
 the `Cargo.toml` files with their own licenses.
+`mt5 calendar` reads the public weekly feed of [ForexFactory](https://www.forexfactory.com/calendar)
+(cached for an hour); the MT5 web terminal has no economic calendar.

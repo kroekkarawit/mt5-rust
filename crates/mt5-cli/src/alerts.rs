@@ -28,6 +28,7 @@ pub const EVENTS: &[(&str, &str, bool)] = &[
     ("ea_error", "EA rejected, failed, paused or hit its daily loss lock", true),
     ("disconnect", "connection lost for a while, and back again", true),
     ("price", "price crossed a line with an alert on it (✎ Draw → 🔔 Alert)", true),
+    ("guard", "a guard rule acted: OCO cancel, breakeven, equity floor (or failed to)", true),
 ];
 pub const CHANNELS: &[&str] = &["telegram", "discord", "mac"];
 
@@ -559,14 +560,14 @@ fn by(comment: &str) -> String {
 }
 
 /// Alert for an opening deal.
-pub fn opened(label: &str, d: &Deal, p: &Position) {
+pub fn opened(label: &str, d: &Deal, p: &Position, note: Option<String>) {
     let dg = p.digits;
     let lvl = |v: f64| if v > 0.0 { px(v, dg) } else { "—".into() };
     notify(
         label,
         "open",
         format!("🟢 Opened {} {} {}", p.side, d.volume, d.symbol),
-        format!("at {} · SL {} · TP {} · #{}{}", px(d.price, dg), lvl(p.sl), lvl(p.tp), p.ticket, by(&p.comment)),
+        format!("at {} · SL {} · TP {} · #{}{}{}", px(d.price, dg), lvl(p.sl), lvl(p.tp), p.ticket, by(&p.comment), note.map(|n| format!("\n📝 {n}")).unwrap_or_default()),
     );
 }
 

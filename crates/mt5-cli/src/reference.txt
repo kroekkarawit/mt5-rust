@@ -1,0 +1,56 @@
+mt5 — MetaTrader 5 from the shell. Piped output is one JSON document per command
+(streams: one per line). Errors: {"error": ...} exit 1; a rejected order exits 2.
+
+ACCOUNT (always name it in scripts: -a <name> or MT5_ACCOUNT; the default can change)
+  -a NAME            account to use            --live   allow orders on a REAL account
+  mt5 accounts       saved accounts            mt5 account / summary   (both carry "login")
+
+MARKET
+  quote SYM                       bid, ask, spread
+  symbol SYM                      volume min/max/step, tick_size, tick_value, point_value
+                                  (account currency per lot), profit currency, trade mode
+  bars SYM --tf M5 --count 100 [--format compact] [--iso]    times = server clock
+  analyze SYM [--tf M5,M15,H1]    per tf: close ema9/21/50/200 rsi14 atr14 hi20 lo20 trend
+  snapshot SYM [--tf M5,H1] [--bars 4]
+                                  account+positions(R, distances, notes)+orders+quote+bars
+                                  +indicators+sessions+high-impact news next 4h
+  time [SYM]                      UTC, server clock and offset, open sessions
+  calendar [--impact high|medium|low] [--hours 24] [--currency USD,EUR]
+
+ORDERS (all take: --sl P --tp P --comment C --note TEXT --client-id ID --check)
+  buy|sell SYM [LOTS] [--risk 1%|50] [--sl-points N --tp-points N]
+  buy-limit|sell-limit|buy-stop|sell-stop SYM [LOTS] PRICE [--risk ...]
+     --risk sizes from the stop: % of equity or an amount; LOTS left out
+     --check validates (volume, stop side, price side, margin, risk) and sends nothing
+     --client-id: the same id again returns the first result, never a second order
+     the answer includes the position / order as it now is
+  calc SYM --side buy|sell --sl P [--entry P] (--risk 1% | --lots L)
+  modify TICKET [--sl P] [--tp P]            (0 removes; returns the position after)
+  modify-order TICKET [--price P] [--sl P] [--tp P]   (one request, stays on the book)
+  close TICKET [--lots L]                    (--lots = partial close)
+  close --all|--symbol S|--side buy|sell|--profit|--loss   (scripts: needs -a)
+  cancel TICKET | cancel --all|--symbol S                   (scripts: needs -a)
+  positions | position TICKET | orders       positions carry sl/tp distance, pl_at_sl,
+                                             pl_at_tp, r_multiple, note
+  note TICKET "why"                          kept on this computer
+
+GUARDS (run in the background session; keep working after you exit; real account: --live)
+  guard oco A B                              one fills or goes → cancel the other
+  guard breakeven T --at-r 1 | --at-price P [--offset X]
+  guard trail T --distance D [--start-r R | --start-price P] [--step S]
+  guard equity-floor AMOUNT [--keep-positions] [--keep-orders]   closes all at the floor
+  guard list | guard remove ID|all
+
+WAIT (instead of polling; one JSON line when the first condition happens)
+  wait [SYM] --until COND [--until COND ...] [--timeout 300]
+  COND: candle:M5  price>X  price<X  position-opened  position-closed[:T]
+        order-gone[:T]  equity<X  equity>X          timeout → {"event":"timeout"}
+
+REVIEW
+  history [--days 7] [--trades]              --trades: entry→exit, P/L, R, reason, note
+  stats [--days 30]                          win rate, expectancy, PF, avg R, max DD,
+                                             by comment
+
+EAs, ALERTS, MCP
+  ea list|start|stop|logs|backtest           alert status|on|off|test
+  mcp [--live]                               MCP server on stdio for this account

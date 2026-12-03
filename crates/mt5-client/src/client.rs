@@ -139,13 +139,15 @@ pub struct Client {
     quotes: Arc<std::sync::Mutex<HashMap<u32, Quote>>>,
     /// one trade in flight at a time: results carry no request id, so they are matched by order
     trading: tokio::sync::Mutex<()>,
+    /// account number given to [`Client::login`]
+    login_no: std::sync::atomic::AtomicU64,
 }
 
 impl Client {
     /// Open `wss://{host}/terminal` and complete the hello handshake.
     pub async fn connect(host: &str) -> Result<Self> {
         let session = Session::open(host, None).await?;
-        Ok(Client { session, device_id: rand::random(), symbols: Default::default(), account: RwLock::new(None), account_at: Default::default(), allow_live: false.into(), subscribed: Default::default(), last: Default::default(), trade: Default::default(), quotes: Default::default(), trading: Default::default() })
+        Ok(Client { session, device_id: rand::random(), symbols: Default::default(), account: RwLock::new(None), account_at: Default::default(), allow_live: false.into(), subscribed: Default::default(), last: Default::default(), trade: Default::default(), quotes: Default::default(), trading: Default::default(), login_no: Default::default() })
     }
 
     /// Resolve a trade server name (or web-terminal URL) and connect.
@@ -179,6 +181,7 @@ impl Client {
         if f.status != 0 {
             return Err(Error::LoginFailed(f.status));
         }
+        self.login_no.store(login, std::sync::atomic::Ordering::SeqCst);
         let acct = self.account().await?;
         self.start_trade_tracking().await?;
         Ok(acct)
@@ -239,7 +242,8 @@ impl Client {
 
     pub async fn account(&self) -> Result<Account> {
         let f = ok(self.session.request(cmd::ACCOUNT, &[], T_SHORT).await?)?;
-        let a = records::account(&f.payload)?;
+        let mut a = records::account(&f.payload)?;
+        a.login = self.login_no.load(std::sync::atomic::Ordering::SeqCst);
         *self.account.write().unwrap() = Some(a.clone());
         *self.account_at.lock().unwrap() = Some(std::time::Instant::now());
         Ok(a)
@@ -356,7 +360,8 @@ impl Client {
     pub async fn last_candles(&self, symbol: &str, tf: Timeframe, count: usize) -> Result<Vec<Candle>> {
         let now = now_secs();
         let span = (tf.seconds().max(60) as i64) * count as i64 * 3 + 7 * 86400; // weekends / gaps
-        let mut c = self.candles(symbol, tf, now - span, now).await?;
+        // bar times are the broker's clock (UTC+2 on many): ask past "now" so none are cut off
+        let mut c = self.candles(symbol, tf, now - span, now + 2 * 86400).await?;
         if c.len() > count {
             c.drain(..c.len() - count);
         }
@@ -588,6 +593,59 @@ impl Client {
         let s = self.symbol(&p.symbol).await?;
         let req = TradeRequest { action: action::SLTP, symbol: s.name, digits: s.digits, filling: filling::RETURN, flags: request::FLAGS_DEFAULT, sl, tp, position: ticket as u64, ..Default::default() };
         self.send_trade(&req).await
+    }
+
+    /// Move a pending order: new price and/or SL/TP (`None` keeps a value, `Some(0.0)` removes
+    /// SL/TP). One request: the order is never off the book in between.
+    pub async fn modify_order(&self, ticket: i64, price: Option<f64>, sl: Option<f64>, tp: Option<f64>) -> Result<TradeOutcome> {
+        let (_, orders) = self.positions_and_orders().await?;
+        let o = orders.into_iter().find(|o| o.ticket == ticket).ok_or_else(|| Error::Other(format!("no pending order {ticket}")))?;
+        let s = self.symbol(&o.symbol).await?;
+        let req = TradeRequest {
+            action: action::MODIFY,
+            symbol: s.name,
+            lots: o.volume_current.max(o.volume_initial),
+            digits: s.digits,
+            order: ticket,
+            order_type: o.type_id,
+            filling: filling::RETURN,
+            flags: request::FLAGS_DEFAULT,
+            price: price.unwrap_or(o.price),
+            sl: sl.unwrap_or(o.sl),
+            tp: tp.unwrap_or(o.tp),
+            ..Default::default()
+        };
+        self.send_trade(&req).await
+    }
+
+    /// Money in the account currency that a 1.0 price move is worth on 1 lot of `symbol`
+    /// (contract size × profit-currency conversion; cent accounts count in cents).
+    pub async fn money_per_price_unit(&self, symbol: &str) -> Result<(Symbol, SymbolSpec, f64)> {
+        let (s, spec) = self.symbol_spec(symbol).await?;
+        let acct = match self.cached_account() {
+            Some(a) => a,
+            None => self.account().await?,
+        };
+        let (ccy, mult) = if acct.currency.eq_ignore_ascii_case("USC") { ("USD".to_string(), 100.0) } else { (acct.currency.clone(), 1.0) };
+        let profit_ccy = if spec.currency_profit.is_empty() { quote_currency(&s.name).unwrap_or_default() } else { spec.currency_profit.clone() };
+        let conv = if profit_ccy.is_empty() || profit_ccy.eq_ignore_ascii_case(&ccy) {
+            1.0
+        } else {
+            // a symbol quoting profit-ccy in account-ccy (or the other way round)
+            let pick = |pair: String| -> Option<String> {
+                let c = self.symbols.read().unwrap();
+                c.by_name.keys().filter(|n| n.starts_with(&pair)).min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b))).cloned()
+            };
+            if let Some(n) = pick(format!("{profit_ccy}{ccy}")) {
+                self.quote(&n, Duration::from_secs(10)).await?.bid
+            } else if let Some(n) = pick(format!("{ccy}{profit_ccy}")) {
+                1.0 / self.quote(&n, Duration::from_secs(10)).await?.bid
+            } else {
+                return Err(Error::Other(format!("no symbol to convert {profit_ccy} into {ccy}")));
+            }
+        };
+        let v = spec.contract_size * conv * mult;
+        Ok((s, spec, v))
     }
 
     /// Pending order: kind = buy_limit | sell_limit | buy_stop | sell_stop.

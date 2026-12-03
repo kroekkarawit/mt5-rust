@@ -113,33 +113,37 @@ mod keychain {
     pub fn delete(_: &str) {}
 }
 
-/// A saved account's settings with its password filled in from the Keychain. A password still
-/// in the file is moved into the Keychain first (kept in the file if that fails).
+/// A saved account's settings. A password still in the file is moved into the Keychain first
+/// (kept in the file if that fails). A Keychain password is not read here: most commands go to a
+/// running session and need none; `keychain_password` reads it when a login is about to happen.
 pub fn read_account(name: &str) -> BTreeMap<String, String> {
-    let mut env = read_env(&path(name));
+    let env = read_env(&path(name));
     let (Some(server), Some(login)) = (env.get("MT5_SERVER").cloned(), env.get("MT5_LOGIN").and_then(|s| s.parse::<u64>().ok())) else { return env };
     let key = keychain::key(&server, login);
-    match env.get("MT5_PASSWORD").filter(|p| !p.is_empty()).cloned() {
-        Some(pw) => {
-            // read back before dropping it from the file: never lose the only copy
-            if keychain::set(&key, &pw) && keychain::get(&key).as_deref() == Some(pw.as_str()) {
-                let _ = write_file(name, &server, login, None);
-            }
+    if let Some(pw) = env.get("MT5_PASSWORD").filter(|p| !p.is_empty()) {
+        // read back before dropping it from the file: never lose the only copy
+        if keychain::set(&key, pw) && keychain::get(&key).as_deref() == Some(pw.as_str()) {
+            let _ = write_file(name, &server, login, None);
         }
-        None if env.get("MT5_PASSWORD_STORE").is_some_and(|s| s == "keychain") => {
-            match keychain::read(&key) {
-                Ok(pw) => {
-                    env.insert("MT5_PASSWORD".into(), pw);
-                }
-                // shown instead of a bare "no password" when a session has to log in
-                Err(e) => {
-                    std::env::set_var("MT5_KEYCHAIN_ERROR", format!("the macOS Keychain did not give this program the password of {key}: {e}. Allow it in Keychain Access (item \"{key}\", service mt5-rust → Access Control), or log in again: mt5 login {name} --server \"{server}\" --login {login}"));
-                }
-            }
-        }
-        None => {}
     }
     env
+}
+
+/// The password of `login` on `server` from the Keychain, read now (a login is about to
+/// happen). On failure the reason is left in MT5_KEYCHAIN_ERROR for the error message.
+pub fn keychain_password(server: &str, login: u64) -> Option<String> {
+    let saved = list().into_iter().find(|a| a.login == login && a.server == server)?;
+    if !read_env(&path(&saved.name)).get("MT5_PASSWORD_STORE").is_some_and(|s| s == "keychain") {
+        return None;
+    }
+    let (name, key) = (saved.name, keychain::key(server, login));
+    match keychain::read(&key) {
+        Ok(pw) => Some(pw),
+        Err(e) => {
+            std::env::set_var("MT5_KEYCHAIN_ERROR", format!("the macOS Keychain did not give this program the password of {key}: {e}. Allow it in Keychain Access (item \"{key}\", service mt5-rust → Access Control), or log in again: mt5 login {name} --server \"{server}\" --login {login}"));
+            None
+        }
+    }
 }
 
 pub fn save(name: &str, server: &str, login: u64, password: &str) -> Result<()> {

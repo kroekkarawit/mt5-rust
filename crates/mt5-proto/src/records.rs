@@ -49,6 +49,8 @@ pub fn login_reply(p: &[u8]) -> LoginReply {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Account {
+    /// Account number (filled in by the client: the record itself does not carry it)
+    pub login: u64,
     pub balance: f64,
     pub credit: f64,
     pub currency: String,
@@ -77,6 +79,7 @@ pub fn account(p: &[u8]) -> Result<Account> {
     };
     let is_demo = trade_mode == 0 && !looks_real(&group) && !looks_real(&server);
     Ok(Account {
+        login: 0,
         balance: cents(r.f64(9)?),
         credit: cents(r.f64(17)?),
         currency: r.wstr(25, 64)?,
@@ -136,6 +139,14 @@ pub struct SymbolSpec {
     pub volume_min: f64,
     pub volume_max: f64,
     pub volume_step: f64,
+    /// smallest price unit (10^-digits)
+    pub point: f64,
+    /// smallest price change (the point when the server leaves it unset)
+    pub tick_size: f64,
+    pub currency_base: String,
+    /// currency profit is counted in before conversion to the account currency
+    pub currency_profit: String,
+    pub currency_margin: String,
 }
 
 pub const RESOLVE_RECORD: usize = 3068;
@@ -151,6 +162,11 @@ pub fn resolve(p: &[u8]) -> Result<Vec<SymbolSpec>> {
             volume_min: raw_to_lots(r.u64(o + 1872)?),
             volume_max: raw_to_lots(r.u64(o + 1880)?),
             volume_step: raw_to_lots(r.u64(o + 1888)?),
+            point: r.f64(o + 1396).unwrap_or(0.0),
+            tick_size: Some(r.f64(o + 1448).unwrap_or(0.0)).filter(|t| *t > 0.0 && t.is_finite()).unwrap_or_else(|| r.f64(o + 1396).unwrap_or(0.0)),
+            currency_base: r.wstr(o + 1276, 32).unwrap_or_default(),
+            currency_profit: r.wstr(o + 1308, 32).unwrap_or_default(),
+            currency_margin: r.wstr(o + 1340, 32).unwrap_or_default(),
         });
         o += RESOLVE_RECORD;
     }

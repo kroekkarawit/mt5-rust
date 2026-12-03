@@ -237,7 +237,8 @@ async fn ask(c: &Creds, op: &str) -> Option<Value> {
 }
 
 async fn start_background(c: &Creds) -> Result<()> {
-    let pw = c.password.as_deref().with_context(|| std::env::var("MT5_KEYCHAIN_ERROR").unwrap_or_else(|_| format!("no session running for {} and no MT5_PASSWORD to start one", key(&c.server, c.login))))?;
+    let pw = crate::password_now(c);
+    let pw = pw.as_deref().with_context(|| std::env::var("MT5_KEYCHAIN_ERROR").unwrap_or_else(|_| format!("no session running for {} and no MT5_PASSWORD to start one", key(&c.server, c.login))))?;
     ensure_run_dir()?;
     // keep one old log; a daemon that runs for weeks must not grow it without bound
     if std::fs::metadata(log_path(c)).is_ok_and(|m| m.len() > 5 << 20) {
@@ -325,8 +326,34 @@ pub async fn command(cli: &Cli, action: DaemonCmd) -> Result<i32> {
             out.emit(&ask(&c, "stop").await.unwrap_or_else(|| json!({ "running": false }))).await?;
             Ok(0)
         }
+        DaemonCmd::Restart => {
+            let v = restart(&c).await?;
+            out.emit(&v).await?;
+            Ok(0)
+        }
         DaemonCmd::List => unreachable!(),
     }
+}
+
+/// Restart a running session on the current program file without logging in from scratch
+/// (it keeps its password). Errors if there is none, or it is too old to know how.
+pub async fn restart(c: &Creds) -> Result<Value> {
+    let before = ask(c, "status").await.context("no session running")?;
+    let old_uptime = before["uptime_s"].as_i64().unwrap_or(0);
+    let v = ask(c, "restart").await.context("session not answering")?;
+    if v["restarting"].as_bool() != Some(true) {
+        bail!("this session's version cannot restart itself: {}", v["error"].as_str().unwrap_or("unknown"));
+    }
+    for _ in 0..400 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if let Some(s) = ask(c, "status").await {
+            // the same pid comes back (exec): a fresh uptime tells the new start
+            if s["uptime_s"].as_i64().unwrap_or(i64::MAX) < old_uptime.max(1) {
+                return Ok(s);
+            }
+        }
+    }
+    bail!("the session did not come back within a minute (log: {})", log_path(c).display())
 }
 
 async fn status_at(p: &std::path::Path) -> Option<Value> {
@@ -350,6 +377,7 @@ struct State {
     fatal: StdMutex<Option<String>>,
     last_fail: StdMutex<Option<(std::time::Instant, String)>>,
     ea: std::sync::OnceLock<Arc<crate::ea::Host>>,
+    guards: std::sync::OnceLock<Arc<crate::guard::Guards>>,
 }
 
 impl State {
@@ -427,7 +455,7 @@ async fn serve(c: Creds) -> Result<i32> {
         bail!("already running for {} ({})", key(&c.server, c.login), path.display());
     };
     let _ = std::fs::remove_file(&path); // left by a session that died; we hold the lock
-    let st = Arc::new(State { creds: c, password, client: RwLock::new(None), trade_lock: Default::default(), started: now(), reconnects: AtomicU32::new(0), fatal: StdMutex::new(None), last_fail: StdMutex::new(None), ea: Default::default() });
+    let st = Arc::new(State { creds: c, password, client: RwLock::new(None), trade_lock: Default::default(), started: now(), reconnects: AtomicU32::new(0), fatal: StdMutex::new(None), last_fail: StdMutex::new(None), ea: Default::default(), guards: Default::default() });
     st.client().await?; // fail fast on a bad login, before anyone can connect
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
@@ -438,9 +466,10 @@ async fn serve(c: Creds) -> Result<i32> {
             let s = s2.clone();
             Box::pin(async move { s.client().await })
         });
-        let host = crate::ea::Host::new(&key(&st.creds.server, st.creds.login), get, st.trade_lock.clone());
+        let host = crate::ea::Host::new(&key(&st.creds.server, st.creds.login), get.clone(), st.trade_lock.clone());
         host.resume();
         let _ = st.ea.set(host);
+        let _ = st.guards.set(crate::guard::Guards::new(&key(&st.creds.server, st.creds.login), get, st.trade_lock.clone()));
     }
 
     let label = crate::alerts::account_label(&st.creds.server, st.creds.login);
@@ -495,7 +524,9 @@ async fn serve(c: Creds) -> Result<i32> {
 
     use tokio::signal::unix::{signal, SignalKind};
     let (mut term, mut int, mut hup) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?, signal(SignalKind::hangup())?);
-    let (stop_tx, mut stop_rx) = tokio::sync::mpsc::channel::<()>(1);
+    // true: start again on the program file as it is now (after an update), keeping the login
+    let (stop_tx, mut stop_rx) = tokio::sync::mpsc::channel::<bool>(1);
+    let mut restart = false;
     loop {
         tokio::select! {
             a = listener.accept() => match a {
@@ -508,7 +539,10 @@ async fn serve(c: Creds) -> Result<i32> {
             _ = term.recv() => break,
             _ = int.recv() => break,
             _ = hup.recv() => {} // survive the terminal that started us closing
-            _ = stop_rx.recv() => break,
+            r = stop_rx.recv() => {
+                restart = r.unwrap_or(false);
+                break;
+            }
         }
     }
     watcher.abort();
@@ -528,6 +562,16 @@ async fn serve(c: Creds) -> Result<i32> {
         c.logout().await;
     }
     tracing::info!("stopped");
+    if restart {
+        // the same process (and its password, in the environment) on the new program: no
+        // Keychain read and no password prompt after an update
+        drop(_lock);
+        use std::os::unix::process::CommandExt;
+        let exe = crate::exe()?;
+        tracing::info!("restarting on {}", exe.display());
+        let e = std::process::Command::new(exe).args(["daemon", "run"]).exec();
+        tracing::error!("restart failed: {e}");
+    }
     Ok(0)
 }
 
@@ -660,7 +704,10 @@ async fn trade_alerts(st: Arc<State>, label: String) {
                     }
                 }
                 if d.entry == 0 {
-                    crate::alerts::opened(&label, &d, &position);
+                    // the note is saved right after the order's answer: give it a moment
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let note = crate::agent::note_of(&crate::agent::acct_key(&c), position.ticket).or_else(|| crate::agent::note_of(&crate::agent::acct_key(&c), d.order));
+                    crate::alerts::opened(&label, &d, &position, note);
                     known.insert(position.ticket, position);
                 } else {
                     let prev = known.get(&d.position_id).cloned();
@@ -676,7 +723,7 @@ async fn trade_alerts(st: Arc<State>, label: String) {
     }
 }
 
-async fn handle(st: Arc<State>, s: UnixStream, stop: tokio::sync::mpsc::Sender<()>) {
+async fn handle(st: Arc<State>, s: UnixStream, stop: tokio::sync::mpsc::Sender<bool>) {
     let (r, w) = s.into_split();
     let mut lines = BufReader::new(r).lines();
     let mut out = Out::Sock(w);
@@ -690,7 +737,12 @@ async fn handle(st: Arc<State>, s: UnixStream, stop: tokio::sync::mpsc::Sender<(
             }
             "stop" => {
                 let _ = out.emit(&json!({ "running": false, "stopped": true })).await;
-                let _ = stop.send(()).await;
+                let _ = stop.send(false).await;
+                0
+            }
+            "restart" => {
+                let _ = out.emit(&json!({ "restarting": true, "pid": std::process::id() })).await;
+                let _ = stop.send(true).await;
                 0
             }
             "exec" => {
@@ -699,7 +751,7 @@ async fn handle(st: Arc<State>, s: UnixStream, stop: tokio::sync::mpsc::Sender<(
                     Ok(cli) => match st.client().await {
                         Err(e) => fail(&mut out, e).await,
                         Ok(client) => {
-                            let ctx = Ctx { client, live: req.live, trade_lock: st.trade_lock.clone(), ea: st.ea.get().cloned() };
+                            let ctx = Ctx { client, live: req.live, trade_lock: st.trade_lock.clone(), ea: st.ea.get().cloned(), guards: st.guards.get().cloned() };
                             let Some(cmd) = cli.cmd.as_ref() else {
                                 let _ = out.emit(&json!({ "error": "no command" })).await;
                                 let _ = out.emit(&json!({ "__exit": 1 })).await;

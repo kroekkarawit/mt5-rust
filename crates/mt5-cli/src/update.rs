@@ -280,6 +280,11 @@ async fn restart_sessions() {
     for (server, login, pid) in running {
         let bare = Creds { server: server.clone(), login, password: None };
         let label = format!("{login}@{server}");
+        // a session that can restart itself keeps its login: no Keychain prompt
+        if daemon::restart(&bare).await.is_ok() {
+            println!("  session {label}: restarted on the new version");
+            continue;
+        }
         if !daemon::stop(&bare).await {
             println!("  session {label}: could not stop it; run `mt5 daemon stop` for it later");
             continue;
