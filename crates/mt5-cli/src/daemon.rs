@@ -375,10 +375,20 @@ struct State {
     reconnects: AtomicU32,
     /// Set when the server rejects the password: never retried, so a bad password cannot lock the account.
     fatal: StdMutex<Option<String>>,
-    last_fail: StdMutex<Option<(std::time::Instant, String)>>,
+    /// last failed login: when, why, and whether the server rejected the login itself
+    last_fail: StdMutex<Option<(std::time::Instant, String, bool)>>,
+    /// this password has logged in before: a later rejection is most likely the broker's
+    /// maintenance (Exness rejects every login for a while on weekends), so it is retried slowly
+    ever_ok: std::sync::atomic::AtomicBool,
+    rejected_since: StdMutex<Option<std::time::Instant>>,
     ea: std::sync::OnceLock<Arc<crate::ea::Host>>,
     guards: std::sync::OnceLock<Arc<crate::guard::Guards>>,
 }
+
+/// After a password that worked is rejected: wait this long between tries (few enough that the
+/// broker never locks the account), and give up after this long.
+const REJECTED_RETRY: Duration = Duration::from_secs(300);
+const REJECTED_GIVE_UP: Duration = Duration::from_secs(48 * 3600);
 
 impl State {
     /// The live session, reconnecting if the old one dropped.
@@ -391,7 +401,11 @@ impl State {
         }
         // a login just failed: answer at once instead of every caller (TUI polls each second)
         // queueing up for another full login; the watcher keeps retrying with backoff
-        if let Some((at, e)) = self.last_fail.lock().unwrap().as_ref() {
+        if let Some((at, e, rejected)) = self.last_fail.lock().unwrap().as_ref() {
+            if *rejected && at.elapsed() < REJECTED_RETRY {
+                let next = REJECTED_RETRY.saturating_sub(at.elapsed()).as_secs();
+                bail!("the server is rejecting the login ({e}); next try in {next}s");
+            }
             if at.elapsed() < Duration::from_secs(4) {
                 bail!("reconnecting to the server ({e})");
             }
@@ -411,13 +425,22 @@ impl State {
                 }
                 *slot = Some(c.clone());
                 *self.last_fail.lock().unwrap() = None;
+                *self.rejected_since.lock().unwrap() = None;
+                self.ever_ok.store(true, Ordering::SeqCst);
                 Ok(c)
             }
             Err(e) => {
-                *self.last_fail.lock().unwrap() = Some((std::time::Instant::now(), format!("{e:#}")));
-                if matches!(e.downcast_ref::<mt5_client::Error>(), Some(mt5_client::Error::LoginFailed(_))) {
-                    let msg = format!("login rejected by the server ({e:#}); not retrying. Fix the password, then `mt5 daemon stop` and run again");
-                    *self.fatal.lock().unwrap() = Some(msg);
+                let rejected = matches!(e.downcast_ref::<mt5_client::Error>(), Some(mt5_client::Error::LoginFailed(_)));
+                *self.last_fail.lock().unwrap() = Some((std::time::Instant::now(), format!("{e:#}"), rejected));
+                if rejected {
+                    let since = *self.rejected_since.lock().unwrap().get_or_insert_with(std::time::Instant::now);
+                    if !self.ever_ok.load(Ordering::SeqCst) {
+                        let msg = format!("login rejected by the server ({e:#}); not retrying. Fix the password, then `mt5 daemon stop` and run again");
+                        *self.fatal.lock().unwrap() = Some(msg);
+                    } else if since.elapsed() >= REJECTED_GIVE_UP {
+                        let msg = format!("the server has rejected the login for {} ({e:#}); stopped retrying. If the password changed: `mt5 daemon stop` and run again", fmt_dur(since.elapsed()));
+                        *self.fatal.lock().unwrap() = Some(msg);
+                    }
                 }
                 Err(e)
             }
@@ -455,7 +478,7 @@ async fn serve(c: Creds) -> Result<i32> {
         bail!("already running for {} ({})", key(&c.server, c.login), path.display());
     };
     let _ = std::fs::remove_file(&path); // left by a session that died; we hold the lock
-    let st = Arc::new(State { creds: c, password, client: RwLock::new(None), trade_lock: Default::default(), started: now(), reconnects: AtomicU32::new(0), fatal: StdMutex::new(None), last_fail: StdMutex::new(None), ea: Default::default(), guards: Default::default() });
+    let st = Arc::new(State { creds: c, password, client: RwLock::new(None), trade_lock: Default::default(), started: now(), reconnects: AtomicU32::new(0), fatal: StdMutex::new(None), last_fail: StdMutex::new(None), ever_ok: Default::default(), rejected_since: StdMutex::new(None), ea: Default::default(), guards: Default::default() });
     st.client().await?; // fail fast on a bad login, before anyone can connect
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
@@ -484,6 +507,7 @@ async fn serve(c: Creds) -> Result<i32> {
             let mut down_since: Option<std::time::Instant> = None;
             let mut told = false;
             let mut told_fatal = false;
+            let mut told_rejected = false;
             loop {
                 tokio::time::sleep(Duration::from_secs(backoff)).await;
                 let down = st.client.read().await.as_ref().map_or(true, |c| c.is_closed());
@@ -494,6 +518,7 @@ async fn serve(c: Creds) -> Result<i32> {
                         }
                     }
                     told = false;
+                    told_rejected = false;
                     backoff = 5;
                     continue;
                 }
@@ -516,6 +541,13 @@ async fn serve(c: Creds) -> Result<i32> {
                     Err(e) => {
                         tracing::warn!("reconnect failed: {e:#}");
                         backoff = (backoff * 2).min(60);
+                        let rejected = st.rejected_since.lock().unwrap().is_some();
+                        if rejected && !told_rejected && st.fatal.lock().unwrap().is_none() {
+                            crate::alerts::notify(&label, "disconnect", "🔐 Login rejected, retrying".into(), format!(
+                                "the server refused the login that worked before (often broker maintenance); trying again every {} min for up to {} h. EAs wait meanwhile",
+                                REJECTED_RETRY.as_secs() / 60, REJECTED_GIVE_UP.as_secs() / 3600));
+                            told_rejected = true;
+                        }
                     }
                 }
             }
